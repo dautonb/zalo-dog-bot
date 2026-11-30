@@ -1,0 +1,8 @@
+{
+  "_huongdan": "Điền sticker cho từng cảm xúc: mỗi phần tử là {\"id\": <stickerId>, \"cateId\": <cateId>, \"type\": 7}. Bot chọn ngẫu nhiên 1 sticker trong danh sách khi AI gắn thẻ [STICKER:TEN]. Danh sách rỗng = không gửi sticker. Lấy id/cateId bằng cách bật LOG_IDS=true rồi gửi sticker vào nhóm (xem README). Bạn có thể thêm cảm xúc mới, ví dụ \"GIAN\": [...], AI sẽ tự biết dùng [STICKER:GIAN].",
+  "_vidu": [{ "id": 12345, "cateId": 678, "type": 7 }],
+  "VUI": [],
+  "DOI_AN": [],
+  "BUON": [],
+  "NGAC_NHIEN": []
+}

@@ -1,0 +1,15 @@
+# Thư viện
+node_modules/
+
+# Bí mật / dữ liệu riêng tư — TUYỆT ĐỐI KHÔNG đưa lên repo public
+.env
+.env.*
+auth.json
+cookie.json
+credentials.json
+chats/
+qr.png
+
+# Khác
+*.log
+.DS_Store
