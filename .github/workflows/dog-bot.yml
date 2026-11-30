@@ -1,0 +1,56 @@
+name: Zalo Dog Bot
+
+on:
+  schedule:
+    - cron: "*/5 * * * *" # mỗi 5 phút. Mỗi phiên chạy ~5h40m nên cron chỉ để "xếp hàng" phiên kế tiếp (xem concurrency bên dưới)
+  workflow_dispatch:
+    inputs:
+      log_ids:
+        description: "Bật LOG_IDS: in stickerId/cateId và ID nhóm ra log (log repo public là CÔNG KHAI — dùng xong hãy xóa run này)"
+        type: boolean
+        default: false
+
+# Workflow chỉ cần đọc mã nguồn của repo public này.
+# Việc đọc/ghi repo private dùng PAT_TOKEN riêng.
+permissions:
+  contents: read
+
+# Zalo Web chỉ cho phép 1 kết nối cùng lúc -> tuyệt đối không để 2 phiên chạy chồng nhau.
+# Phiên đang chạy không bị hủy; một phiên mới (được cron xếp hàng) sẽ tự chạy ngay khi phiên cũ kết thúc,
+# nên bot gần như online liên tục. Các lần cron thừa sẽ hiện là "cancelled" trong tab Actions — bình thường.
+concurrency:
+  group: zalo-dog-bot
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350 # 20400s = 340 phút + cài đặt + lưu dữ liệu. Giới hạn tối đa của GitHub là 360 phút
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cài thư viện
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Chạy bot (20400 giây ≈ 5 giờ 40 phút)
+        run: node index.js
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ secrets.OPENROUTER_MODEL || vars.OPENROUTER_MODEL }}
+          MEMORY_REPO: ${{ secrets.MEMORY_REPO }}
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+          TARGET_GROUP_IDS: ${{ secrets.TARGET_GROUP_IDS }}
+          BOT_TRIGGER_PREFIX: ${{ secrets.BOT_TRIGGER_PREFIX || vars.BOT_TRIGGER_PREFIX }}
+          RUN_DURATION_SECONDS: "20400"
+          LOG_IDS: ${{ inputs.log_ids || vars.LOG_IDS || 'false' }}
