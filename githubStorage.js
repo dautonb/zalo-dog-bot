@@ -17,6 +17,66 @@ const MAX_ATTEMPTS = 3;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha1 = (text) => createHash("sha1").update(text).digest("hex");
 
+/**
+ * Giải thích vì sao `text` không phải JSON. TUYỆT ĐỐI không đưa nội dung file (có cookie) vào thông báo:
+ * chỉ nêu vị trí dòng/cột và các gợi ý chung, vì log của GitHub Actions trên repo public là công khai.
+ */
+function describeJsonError(path, text, err) {
+  if (!text.trim()) return `${path} đang TRỐNG — hãy dán nội dung vào rồi commit lại.`;
+
+  const message = String(err?.message ?? "");
+  const parts = [`${path} không phải JSON hợp lệ.`];
+
+  let truncated = false;
+  const at = /position (\d+)/.exec(message);
+  if (at) {
+    const pos = Number(at[1]);
+    const before = text.slice(0, pos);
+    const line = before.split("\n").length;
+    const column = pos - (before.lastIndexOf("\n") + 1) + 1;
+    const ch = text[pos];
+    const shown = ch && /[{}[\],:"'“”‘’]/.test(ch) ? ` (ký tự ${ch})` : "";
+    parts.push(`Lỗi nằm gần dòng ${line}, cột ${column}${shown}.`);
+    truncated = pos >= text.trimEnd().length;
+    if (truncated) parts.push("File có vẻ bị cụt: thiếu dấu } hoặc ] ở cuối.");
+  } else if (/end of JSON/i.test(message)) {
+    parts.push("File bị cụt: thiếu dấu } hoặc ] ở cuối.");
+  }
+
+  const hints = [];
+  const hasCurlyQuotes = /[“”‘’]/.test(text);
+  const hasTrailingComma = /,\s*[}\]]/.test(text);
+  if (hasCurlyQuotes) {
+    hints.push('có dấu nháy kiểu cong (“ ” ‘ ’) do copy từ Word/Zalo/web, JSON chỉ nhận dấu nháy kép thẳng "');
+  }
+  if (hasTrailingComma) hints.push("có dấu phẩy thừa ngay trước } hoặc ]");
+  if (/^\s*\/\/|\/\*/m.test(text)) hints.push("có chú thích // hoặc /* */ (JSON không cho phép)");
+  if (/'[\w-]+'\s*:/.test(text)) hints.push("tên trường đang dùng dấu nháy đơn ' thay vì nháy kép \"");
+  if (/control character/i.test(message)) {
+    hints.push("có ký tự xuống dòng/tab thật nằm bên trong một chuỗi (mỗi chuỗi phải nằm trên một dòng)");
+  }
+  if (/after JSON|non-whitespace/i.test(message)) {
+    hints.push("có nội dung thừa phía sau dấu } cuối cùng (có thể bạn đã dán nội dung 2 lần)");
+  }
+  if (!truncated && /Expected ',' or '[}\]]'/.test(message)) {
+    hints.push('có thể thiếu dấu phẩy giữa hai phần tử/trường, hay gặp nhất là ngay sau dấu ] đóng mảng cookie, trước dòng "imei"');
+  }
+  if (/property name/i.test(message) && !hasCurlyQuotes && !hasTrailingComma) {
+    hints.push('tên trường phải đặt trong dấu nháy kép, ví dụ "imei"');
+  }
+  const first = text.trimStart()[0];
+  if (first && first !== "{" && first !== "[") {
+    hints.push("nội dung phải bắt đầu bằng { (có thể file có chữ thừa ở đầu, hoặc bạn dán nhầm thứ khác)");
+  }
+  if (hints.length) parts.push(`Có thể do: ${hints.join("; ")}.`);
+
+  parts.push(
+    "Hãy kiểm tra file trên máy bạn (mở bằng VS Code sẽ gạch đỏ chỗ lỗi, hoặc chạy: " +
+      "node -e \"JSON.parse(require('fs').readFileSync('auth.json','utf8'))\"). KHÔNG dán cookie lên website kiểm tra JSON.",
+  );
+  return parts.join(" ");
+}
+
 export class GitHubStorage {
   #repo;
   #token;
@@ -24,7 +84,13 @@ export class GitHubStorage {
   #written = new Map(); // path -> hash nội dung lần đọc/ghi gần nhất
 
   constructor({ repo, token }) {
-    if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "")) {
+    // Chấp nhận cả khi lỡ dán URL đầy đủ hoặc đuôi ".git"
+    repo = String(repo ?? "")
+      .trim()
+      .replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, "")
+      .replace(/\.git$/i, "")
+      .replace(/^\/+|\/+$/g, "");
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) {
       throw new Error('MEMORY_REPO phải có dạng "username/ten-repo".');
     }
     if (!token) throw new Error("Thiếu PAT_TOKEN.");
@@ -39,7 +105,7 @@ export class GitHubStorage {
     return `${API_ROOT}/repos/${this.#repo}/contents/${encoded}`;
   }
 
-  async #send(method, path, { body, accept = "application/vnd.github+json" } = {}) {
+  async #send(method, path, { body, accept = "application/vnd.github+json", url } = {}) {
     const headers = {
       Accept: accept,
       Authorization: `Bearer ${this.#token}`,
@@ -51,7 +117,7 @@ export class GitHubStorage {
     let lastError;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       try {
-        const res = await fetch(this.#url(path), {
+        const res = await fetch(url ?? this.#url(path), {
           method,
           headers,
           body: body === undefined ? undefined : JSON.stringify(body),
@@ -126,14 +192,66 @@ export class GitHubStorage {
     return { text, sha: json.sha };
   }
 
+  /**
+   * Gọi khi GitHub trả 404 lúc đọc `path`: với repo private, 404 có thể là "thiếu file" HOẶC "token không có quyền",
+   * nên hàm này kiểm tra từng lớp để chỉ ra nguyên nhân thật. Chỉ trả về chuỗi hướng dẫn (không chứa token / nội dung file).
+   */
+  async diagnose(path) {
+    const repoRes = await this.#send("GET", "", { url: `${API_ROOT}/repos/${this.#repo}` });
+
+    if (repoRes.status === 401) {
+      return "PAT_TOKEN không hợp lệ hoặc đã hết hạn (GitHub trả 401). Hãy tạo token mới và cập nhật secret PAT_TOKEN.";
+    }
+    if (repoRes.status === 403) {
+      return "GitHub từ chối PAT_TOKEN (403): token thiếu quyền, bị giới hạn, hoặc tổ chức sở hữu repo chưa duyệt token.";
+    }
+    if (repoRes.status === 404) {
+      return (
+        "Không truy cập được repo MEMORY_REPO. Có 2 khả năng: (1) secret MEMORY_REPO sai tên (phải đúng dạng username/ten-repo); " +
+        "(2) PAT_TOKEN chưa được cấp quyền cho repo này. Với repo private, GitHub trả 404 (chứ không phải 403) khi token không có quyền. " +
+        'Fine-grained token cần: "Resource owner" = tài khoản chứa repo, "Repository access" = chọn đúng repo, ' +
+        'Permissions → Contents = "Read and write".'
+      );
+    }
+    if (!repoRes.ok) return `Không kiểm tra được repo (GitHub trả ${repoRes.status}).`;
+
+    const repo = await repoRes.json();
+    const notes = [];
+    if (repo.private === false) {
+      notes.push("⚠️ CẢNH BÁO: MEMORY_REPO đang là PUBLIC — cookie Zalo sẽ bị lộ! Hãy chuyển repo sang Private ngay.");
+    }
+
+    const rootRes = await this.#send("GET", "", { url: `${API_ROOT}/repos/${this.#repo}/contents` });
+    if (rootRes.status === 404) {
+      notes.push(`Repo truy cập được nhưng đang TRỐNG (chưa có commit nào). Hãy tạo ${path} bằng Add file → Create new file.`);
+      return notes.join(" ");
+    }
+    if (!rootRes.ok) {
+      notes.push(`Repo truy cập được nhưng không liệt kê được thư mục gốc (GitHub trả ${rootRes.status}).`);
+      return notes.join(" ");
+    }
+
+    const names = (await rootRes.json()).map((item) => String(item.name));
+    const similar = names.filter((n) => /auth|cookie|zalo/i.test(n)).slice(0, 5);
+    notes.push(
+      `Repo truy cập được (PAT_TOKEN và MEMORY_REPO đúng) nhưng KHÔNG có file ${path} ở thư mục gốc của nhánh mặc định "${repo.default_branch}".`,
+    );
+    if (similar.length) {
+      notes.push(`File có tên gần giống ở thư mục gốc: ${similar.join(", ")} — tên file phải CHÍNH XÁC là ${path} (chữ thường, không có đuôi thừa như .txt).`);
+    }
+    notes.push(`File phải nằm ở thư mục gốc (không nằm trong thư mục con) và trên nhánh "${repo.default_branch}".`);
+    return notes.join(" ");
+  }
+
   /** Đọc file JSON. Trả về { data, sha } hoặc null nếu file không tồn tại. */
   async readJson(path) {
     const file = await this.readText(path);
     if (!file) return null;
+    const text = file.text.replace(/^\uFEFF/, ""); // Notepad (Windows) hay lưu UTF-8 kèm BOM
     try {
-      return { data: JSON.parse(file.text), sha: file.sha };
-    } catch {
-      throw new Error(`${path} không phải JSON hợp lệ.`);
+      return { data: JSON.parse(text), sha: file.sha };
+    } catch (err) {
+      throw new Error(describeJsonError(path, text, err));
     }
   }
 

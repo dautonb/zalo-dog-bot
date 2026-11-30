@@ -83,6 +83,16 @@ Bot đọc 3 thông tin đăng nhập: `cookie`, `imei`, `userAgent` (cách lấ
 
 5. **Đóng tab Zalo Web, đừng bấm "Đăng xuất"** (đăng xuất sẽ làm cookie vừa lấy mất hiệu lực).
 
+### Cách tạo `auth.json` không sai cú pháp (khuyên dùng)
+
+Ghép tay JSON rất dễ thiếu dấu phẩy hoặc dính dấu nháy cong. Cách an toàn hơn: lưu phần cookie đã export thành file `cookies.json`, rồi để Node tự ghép (cần cài Node.js trên máy; thay `...` bằng `imei` và `userAgent` của bạn, giữ nguyên dấu nháy bao quanh):
+
+```bash
+IMEI='...' UA='...' node -e "const fs=require('fs');fs.writeFileSync('auth.json',JSON.stringify({cookie:JSON.parse(fs.readFileSync('cookies.json','utf8')),imei:process.env.IMEI,userAgent:process.env.UA},null,2))"
+```
+
+Sau đó vào repo private → *Add file → Upload files* và tải `auth.json` lên (tên file phải đúng là `auth.json`). Nhớ xóa `cookies.json` và `auth.json` trên máy sau khi xong.
+
 Khi `zca-js` làm mới cookie, bot sẽ tự ghi đè `auth.json` (giữ nguyên `imei`, `userAgent`).
 
 ## 4. Đưa mã nguồn lên repo PUBLIC
@@ -189,9 +199,47 @@ npm run start:local  # chạy 1 phiên
 
 | Triệu chứng | Cách xử lý |
 |---|---|
-| `Không tìm thấy auth.json ...` | Kiểm tra tên `MEMORY_REPO`, file `auth.json` nằm ở thư mục gốc, và `PAT_TOKEN` có quyền *Contents: Read and write* với repo đó. |
+| `auth.json không phải JSON hợp lệ` | Xem mục *"Lỗi auth.json không phải JSON hợp lệ"* bên dưới; log cho biết dòng/cột bị lỗi. |
+| `Không đọc được auth.json từ MEMORY_REPO (GitHub trả 404)` | Xem mục *"Lỗi không tìm thấy auth.json"* ngay bên dưới. Dòng `NGUYÊN NHÂN:` trong log sẽ cho biết chính xác bạn sai ở đâu. |
 | `Đăng nhập Zalo thất bại` | Cookie hết hạn/bị vô hiệu (vd do bấm Đăng xuất). Tạo lại `auth.json` theo mục 3. |
 | `Listener đã đóng (mã 3000)` | Tài khoản đang mở ở nơi khác. Đóng Zalo Web / máy tính đó. |
 | Bot không trả lời | Kiểm tra `TARGET_GROUP_IDS` (để trống nếu chưa chắc), từ khóa gọi bot, và log có các dòng `Model ... lỗi` hay không (model free hay bị giới hạn tần suất; bot thử lần lượt cả chuỗi model rồi mới báo "bị lag" trong nhóm). |
 | Bot hay bỏ lỡ tin nhắn | Xem lưu ý 5 ở đầu file: có khoảng trống ngắn giữa các phiên. Nếu mất kết nối Zalo quá 60 giây mà không tự nối lại được, bot tự thoát để phiên kế tiếp đăng nhập lại. |
 | Workflow tự dừng chạy | GitHub tắt cron sau 60 ngày không hoạt động trên repo public. Bật lại trong tab *Actions*. |
+
+### Lỗi "không tìm thấy auth.json" (GitHub trả 404)
+
+Với repo **private**, GitHub trả **404** cho cả hai trường hợp: *file không tồn tại* và *token không có quyền truy cập repo*. Vì vậy bot tự kiểm tra thêm và in dòng `NGUYÊN NHÂN:` trong log. Các nguyên nhân thường gặp:
+
+1. **`PAT_TOKEN` chưa được cấp quyền cho repo private** (hay gặp nhất). Với fine-grained token, cần đủ 3 điều kiện: *Resource owner* là tài khoản chứa repo; *Repository access → Only select repositories* và đã chọn đúng `zalo-dog-memory`; *Permissions → Repository permissions → Contents = Read and write*. Token tạo xong **không thể thêm repo sau đó**, nếu thiếu thì hãy sửa token (Edit) hoặc tạo token mới và cập nhật lại secret.
+2. **Secret `MEMORY_REPO` sai tên.** Phải đúng dạng `username/zalo-dog-memory` (bot chấp nhận cả khi bạn dán URL đầy đủ hoặc đuôi `.git`).
+3. **File sai tên hoặc sai chỗ.** Tên phải chính xác là `auth.json` (chữ thường). Lỗi hay gặp: `auth.json.txt` (Windows ẩn đuôi), `auth (1).json`, hoặc file nằm trong thư mục con. File phải nằm ở **thư mục gốc**, trên **nhánh mặc định** của repo.
+4. **Tạo file trong nhầm repo** (ví dụ tạo `auth.json` trong repo public, hoặc repo cùng tên ở tài khoản khác). Nếu lỡ đưa `auth.json` lên repo public, hãy coi như cookie đã lộ: xóa file, và đăng xuất khỏi Zalo Web để vô hiệu hóa phiên rồi lấy cookie mới.
+
+Tự kiểm tra nhanh trên máy (thay `TOKEN`, `USER`, `REPO`):
+
+```bash
+# 200 = token truy cập được repo; 404 = sai tên repo hoặc token không có quyền
+curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer TOKEN" https://api.github.com/repos/USER/REPO
+
+# 200 = có file auth.json; 404 (trong khi lệnh trên là 200) = thiếu file hoặc sai chỗ
+curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer TOKEN" https://api.github.com/repos/USER/REPO/contents/auth.json
+```
+
+### Lỗi "auth.json không phải JSON hợp lệ"
+
+Bot đã tìm thấy file nhưng không đọc được nội dung. Log sẽ báo **dòng và cột** gần chỗ lỗi cùng các gợi ý (bot không in nội dung file vì trong đó có cookie). Các lỗi hay gặp:
+
+- **Thiếu dấu phẩy** giữa các trường, thường là ngay sau dấu `]` kết thúc mảng cookie, trước dòng `"imei"`.
+- **Dấu nháy cong** `“ ”` hoặc `‘ ’` do copy từ Word, trang web hay tin nhắn. JSON chỉ chấp nhận dấu nháy kép thẳng `"`.
+- **Dấu phẩy thừa** ngay trước `}` hoặc `]` (ví dụ sau trường `userAgent` cuối cùng).
+- **Dán thiếu hoặc dán 2 lần** nội dung (file bị cụt, hoặc có thêm nội dung sau dấu `}` cuối).
+- **Còn chú thích** `// ...` hoặc **còn dòng `...`** lấy từ ví dụ.
+
+Cách kiểm tra trên máy (đừng dán cookie lên website kiểm tra JSON): mở file bằng VS Code, chỗ lỗi sẽ bị gạch đỏ; hoặc chạy
+
+```bash
+node -e "JSON.parse(require('fs').readFileSync('auth.json','utf8'))"
+```
+
+Không có thông báo gì nghĩa là file hợp lệ. Cách tránh hẳn lỗi này là tạo file bằng lệnh ở mục 3. Bot tự bỏ qua BOM (Notepad hay thêm), chấp nhận cookie dạng mảng, dạng đối tượng có trường `cookies`, hoặc chuỗi `"a=b; c=d"`, và sẽ báo rõ nếu thiếu `cookie`/`imei`/`userAgent` hoặc còn giá trị mẫu của README.

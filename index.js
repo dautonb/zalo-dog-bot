@@ -437,7 +437,7 @@ function fingerprintCookies(list) {
 
 /** Cho phép cookie là mảng, đối tượng jar đã serialize, chuỗi JSON hoặc chuỗi header "a=b; c=d". */
 function parseCookieInput(cookie) {
-  if (typeof cookie !== "string") return cookie;
+  if (typeof cookie !== "string") return Array.isArray(cookie) ? cookie.flat(Infinity) : cookie; // phòng khi lỡ lồng mảng trong mảng
   const trimmed = cookie.trim();
   if (trimmed.startsWith("[") || trimmed.startsWith("{")) return JSON.parse(trimmed);
   return trimmed
@@ -765,16 +765,52 @@ async function main() {
   } catch (err) {
     fatal(`Không đọc được auth.json: ${err.message}`);
   }
-  if (!authFile) fatal("Không tìm thấy auth.json trong MEMORY_REPO (hoặc PAT_TOKEN không có quyền đọc repo).");
+  if (!authFile) {
+    // GitHub trả 404 cho cả "thiếu file" lẫn "token không có quyền" -> kiểm tra để báo đúng nguyên nhân
+    let hint = "";
+    try {
+      hint = await storage.diagnose("auth.json");
+    } catch (err) {
+      hint = `(không chẩn đoán được thêm: ${err.message})`;
+    }
+    fatal(`Không đọc được auth.json từ MEMORY_REPO (GitHub trả 404).\n[cún] NGUYÊN NHÂN: ${hint}`);
+  }
+
+  // --- Kiểm tra cấu trúc auth.json (chỉ báo tên trường, không bao giờ in giá trị) ---
+  const authData = authFile.data;
+  if (!authData || typeof authData !== "object" || Array.isArray(authData)) {
+    fatal(
+      'auth.json phải là MỘT ĐỐI TƯỢNG dạng {"cookie": [...], "imei": "...", "userAgent": "..."}' +
+        (Array.isArray(authData) ? ' — hiện file chỉ là một mảng. Hãy đặt mảng cookie vào trường "cookie".' : "."),
+    );
+  }
+  const missingFields = ["cookie", "imei", "userAgent"].filter((key) => {
+    const value = authData[key];
+    if (Array.isArray(value)) return value.length === 0;
+    return typeof value === "string" ? !value.trim() : !value;
+  });
+  if (missingFields.length) fatal(`auth.json thiếu hoặc để trống trường: ${missingFields.join(", ")}.`);
+  if (typeof authData.imei !== "string" || typeof authData.userAgent !== "string") {
+    fatal('Trường "imei" và "userAgent" trong auth.json phải là chuỗi (đặt trong dấu nháy kép).');
+  }
 
   let cookie;
   try {
-    cookie = parseCookieInput(authFile.data?.cookie);
+    cookie = parseCookieInput(authData.cookie);
   } catch {
-    fatal('Trường "cookie" trong auth.json không hợp lệ.');
+    fatal('Trường "cookie" trong auth.json không hợp lệ (chuỗi bắt đầu bằng [ hoặc { nhưng không phải JSON).');
   }
-  const { imei, userAgent } = authFile.data ?? {};
-  if (!cookie || !imei || !userAgent) fatal('auth.json phải có đủ 3 trường: "cookie", "imei", "userAgent".');
+  if (cookieList(cookie).length === 0) {
+    fatal('Trường "cookie" trong auth.json không chứa cookie nào: phải là mảng cookie (export từ J2TEAM Cookies).');
+  }
+  const { imei, userAgent } = authData;
+  if (
+    /^x{6,}[-x]*$/i.test(imei.trim()) ||
+    /DAN_GIA_TRI/i.test(imei) ||
+    cookieList(cookie).some((c) => /DAN_GIA_TRI/i.test(String(c?.value)))
+  ) {
+    fatal("auth.json vẫn còn giá trị mẫu lấy từ README (xxxx... / DAN_GIA_TRI...). Hãy thay bằng cookie và imei thật của bạn.");
+  }
 
   authState.raw = { ...authFile.data, cookie };
   authState.fingerprint = fingerprintCookies(cookieList(cookie));
