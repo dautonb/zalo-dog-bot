@@ -45,6 +45,7 @@ const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Thử lần lượt từ trên xuống dưới; model nào lỗi / hết lượt / không tồn tại thì chuyển sang model kế tiếp.
 const DEFAULT_MODELS = [
+  "particle-ai/particle-1:free"
   "baidu/ernie-5.5-flash-preview:free",
   "nvidia/nemotron-3-ultra-550b-a55b:free",
   "nvidia/nemotron-3.5-lightning:free",
