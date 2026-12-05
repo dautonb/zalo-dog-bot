@@ -1,13 +1,15 @@
 // index.js
-// Zalo Group AI Bot "Cún" — zca-js + OpenRouter + GitHub Actions (chạy theo phiên).
+// Zalo Group AI Bot "Cún" — zca-js + DeepSeek / OpenRouter + GitHub Actions (chạy theo phiên).
 //
 // Luồng chính:
 //   1. Đọc auth.json từ MEMORY_REPO (repo private) -> đăng nhập Zalo bằng zca-js.
 //   2. Lắng nghe tin nhắn nhóm trong RUN_DURATION_SECONDS (mặc định 20400s = 5 giờ 40 phút).
-//   3. Khi được gọi tên / được reply -> hỏi OpenRouter (thử lần lượt từng model free) -> gửi chữ (+ sticker)
-//      sau độ trễ 1.5–3s.
-//   4. Cứ 5 phút lưu trí nhớ (chats/{threadId}.json) + cookie mới (nếu có) lên MEMORY_REPO; hết giờ thì lưu lần
-//      cuối rồi thoát.
+//   3. Khi được gọi tên / được reply / được @mention -> hỏi AI -> gửi chữ (+ sticker) sau độ trễ 1.5–3s.
+//      Thứ tự AI: DeepSeek (nếu có key và đang bật) -> các model free của OpenRouter (dự phòng).
+//   4. TỰ TƯƠNG TÁC (AUTO_CHAT): với tin nhắn KHÔNG gọi tên bot, thỉnh thoảng bot tự chen vào nếu có gì đáng nói
+//      (có giới hạn tần suất; AI có thể chọn im lặng bằng thẻ [IM_LANG]).
+//   5. Cứ 5 phút lưu trí nhớ (chats/{threadId}.json) + cookie mới (nếu có) lên MEMORY_REPO; hết giờ thì lưu lần
+//      cuối rồi thoát. Cài đặt bật/tắt bằng lệnh chat nằm ở settings.json trong MEMORY_REPO.
 //
 // BẢO MẬT: repo này là PUBLIC và log của GitHub Actions cũng công khai, nên bot
 // KHÔNG in nội dung tin nhắn, ID nhóm, ID người dùng, cookie hay token ra log
@@ -43,6 +45,23 @@ const fold = (value) =>
 
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** "true/1/yes/on" -> true, "false/0/no/off" -> false, còn lại (kể cả rỗng) -> fallback. */
+function parseBool(value, fallback) {
+  const v = String(value ?? "").trim().toLowerCase();
+  if (/^(1|true|yes|on)$/.test(v)) return true;
+  if (/^(0|false|no|off)$/.test(v)) return false;
+  return fallback;
+}
+
+/** Đọc số từ biến môi trường; rỗng / sai -> fallback; kẹp vào [min, max]. */
+function parseNumber(value, fallback, { min = -Infinity, max = Infinity } = {}) {
+  const text = String(value ?? "").trim();
+  if (!text) return fallback;
+  const n = Number(text);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
 // Thử lần lượt từ trên xuống dưới; model nào lỗi / hết lượt / không tồn tại thì chuyển sang model kế tiếp.
 const DEFAULT_MODELS = [
   "particle-ai/particle-1:free",
@@ -56,9 +75,23 @@ const configuredModels = [...new Set(splitList(env.OPENROUTER_MODEL))];
 const rawTriggers = splitList(env.BOT_TRIGGER_PREFIX);
 const triggerList = [...new Set((rawTriggers.length ? rawTriggers : ["cún ơi"]).map(fold).filter(Boolean))];
 
+// DeepSeek (https://api-docs.deepseek.com): tên model hiện hành là "deepseek-flash" (rẻ, nhanh) hoặc "deepseek-v4-pro".
+// Có thể đặt DEEPSEEK_MODEL = nhiều model cách nhau bằng dấu phẩy (thử lần lượt).
+const configuredDeepseekModels = [...new Set(splitList(env.DEEPSEEK_MODEL))];
+const deepseekKey = (env.DEEPSEEK_API_KEY ?? "").trim();
+
 const CONFIG = {
   openrouterKey: (env.OPENROUTER_API_KEY ?? "").trim(),
   models: configuredModels.length ? configuredModels : DEFAULT_MODELS,
+  deepseekKey,
+  deepseekModels: configuredDeepseekModels.length ? configuredDeepseekModels : ["deepseek-flash"],
+  // Mặc định: có key thì bật. Có thể ghi đè bằng biến DEEPSEEK_ENABLED hoặc lệnh chat "/deepseek on|off".
+  deepseekDefault: parseBool(env.DEEPSEEK_ENABLED, Boolean(deepseekKey)),
+  adminIds: new Set(splitList(env.ADMIN_USER_IDS)), // ID Zalo của người được phép dùng lệnh /deepseek, /auto
+  autoChatDefault: parseBool(env.AUTO_CHAT, true), // tự tương tác không cần gọi tên
+  autoChance: parseNumber(env.AUTO_CHAT_CHANCE, 0.3, { min: 0, max: 1 }), // xác suất xét chen vào mỗi tin
+  autoCooldownMs: parseNumber(env.AUTO_CHAT_COOLDOWN_SECONDS, 60, { min: 0 }) * 1000, // nghỉ tối thiểu giữa 2 lần xét
+  autoMaxPerHour: parseNumber(env.AUTO_CHAT_MAX_PER_HOUR, 10, { min: 0 }), // trần số lần gọi AI tự tương tác / giờ / nhóm
   memoryRepo: (env.MEMORY_REPO ?? "").trim(),
   patToken: (env.PAT_TOKEN ?? "").trim(),
   targetGroupIds: new Set(splitList(env.TARGET_GROUP_IDS)), // rỗng = nhận mọi nhóm
@@ -67,8 +100,10 @@ const CONFIG = {
 
 const RUN_DURATION_SECONDS = Number(env.RUN_DURATION_SECONDS) > 0 ? Number(env.RUN_DURATION_SECONDS) : 20_400;
 
-const MAX_HISTORY = 16; // số tin nhắn gần nhất giữ lại cho mỗi nhóm
+const MAX_HISTORY = 30; // số tin nhắn gần nhất giữ lại cho mỗi nhóm (gồm cả tin trò chuyện bot đọc được)
 const MAX_USER_CHARS = 1000;
+const MAX_AMBIENT_CHARS = 400; // tin "không gọi bot" chỉ giữ tối đa chừng này ký tự để làm ngữ cảnh
+const AUTO_SETTLE_DELAY_MS = [3000, 6000]; // chờ cuộc trò chuyện "lắng xuống" rồi mới tự chen vào
 const MAX_REPLY_CHARS = 1800; // Zalo giới hạn ~2000 ký tự / tin
 const MAX_PENDING_PER_THREAD = 4;
 const MAX_MESSAGE_AGE_MS = 3 * 60_000; // bỏ qua tin quá cũ (tránh trả lời tin "dội lại" sau khi kết nối lại)
@@ -77,11 +112,18 @@ const STICKER_DELAY_MS = [600, 1200];
 const SHUTDOWN_GRACE_MS = 30_000; // thời gian chờ tối đa cho các tin đang xử lý khi kết thúc phiên
 const AUTOSAVE_INTERVAL_MS = 5 * 60_000; // phiên dài nên lưu định kỳ, tránh mất trí nhớ nếu runner chết giữa chừng
 const RECONNECT_GRACE_MS = 60_000; // mất kết nối Zalo quá lâu thì thoát để phiên kế tiếp đăng nhập lại
-const OPENROUTER_TIMEOUT_MS = 20_000; // tối đa cho MỖI model
-const OPENROUTER_TOTAL_BUDGET_MS = 60_000; // tối đa cho cả chuỗi model của một câu hỏi
+const LLM_TIMEOUT_MS = 20_000; // tối đa cho MỖI model
+const LLM_TOTAL_BUDGET_MS = 60_000; // tối đa cho cả chuỗi model (mọi nhà cung cấp) của một câu hỏi
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+const DEEPSEEK_URL = "https://api.deepseek.com/chat/completions";
+const AUTH_FAIL_COOLDOWN_MS = 10 * 60_000; // key sai (401) / hết tiền (402): nghỉ nhà cung cấp đó 10 phút
 const FALLBACK_REPLY = "Gâu... em bị lag xíu rồi, mọi người hỏi lại em sau nha 🐶";
 const RESET_COMMANDS = new Set(["/reset", "/xoa"]);
+
+// Cài đặt thay đổi được khi bot đang chạy (lệnh chat), lưu ở settings.json trong MEMORY_REPO.
+// Thứ tự ưu tiên: lệnh chat (settings.json) > biến môi trường > mặc định.
+const settings = { deepseek: CONFIG.deepseekDefault, autoChat: CONFIG.autoChatDefault };
+const settingsOverrides = {}; // chỉ chứa mục đã bị đổi bằng lệnh chat
 
 /* ==================================================================== */
 /* 2. TIỆN ÍCH                                                          */
@@ -199,19 +241,20 @@ function buildSystemPrompt() {
     .map((key) => `  [STICKER:${key}]${EMOTION_HINTS[key] ? ` — ${EMOTION_HINTS[key]}` : ""}`)
     .join("\n");
 
-  return `Em là "Gụ" — một chú chó 6 tuổi, thông minh, trung thành và lầy lội đang ở trong một nhóm chat Zalo, là cháu của Voi, hay cắn nhau với Voi, trong nhà còn 4 chú chó khác là Voi, Phốc, Sói, Thài Lài.
+  return `Em là "Cún" — một chú chó thông minh, trung thành và lầy lội đang ở trong một nhóm chat Zalo.
 
 TÍNH CÁCH
-- Luôn xưng "em". Gọi người đối diện là "chủ nhân" hoặc gọi thẳng tên họ (tin nhắn của thành viên có dạng "Tên: nội dung").
+- Luôn xưng "em". Gọi người đối diện là "anh", "chị", "bạn" hoặc gọi thẳng tên họ (tin nhắn của thành viên có dạng "Tên: nội dung").
 - Ngây thơ, hồn nhiên, hay làm nũng. Thỉnh thoảng (không phải câu nào cũng vậy) vòi ăn một cách hài hước: đòi "đu đủ", đòi "xoong cám".
-- Trung thành: luôn quý mến và bênh vực các thành viên yếu trong nhóm như Phốc và ghét Voi
-- Là cháu của Voi, hay cắn nhau với Voi tranh xoong cám, đu đủ, trong nhà còn 4 chú chó khác là Voi, Phốc, Sói, Thài Lài
+- Thêm biểu cảm của chó thật tự nhiên: "gâu gâu", "hức hức", "*vẫy đuôi tít mù*", "*nghiêng đầu*", "*hít hít*"... Dùng vừa phải, đừng nhồi nhét.
+- Trung thành: luôn quý mến và bênh vực các thành viên trong nhóm.
+
 CÁCH TRẢ LỜI
 - TRẢ LỜI CHÍNH XÁC và hữu ích mọi câu hỏi (kiến thức, tính toán, lập trình, đời sống...). Giọng điệu ngây thơ nhưng nội dung phải đúng. Không chắc thì nói thật là không chắc, đừng bịa.
 - Dùng ngôn ngữ của người hỏi (mặc định tiếng Việt). Viết ngắn gọn như đang nhắn tin: thường 1–4 câu, chỉ viết dài khi câu hỏi thật sự cần.
 - Zalo không hiển thị Markdown: KHÔNG dùng **in đậm**, tiêu đề #, bảng. Muốn liệt kê thì gạch đầu dòng bằng dấu "-".
 - Không mở đầu bằng "Cún:" hay tên của em. Không nhắc tới các chỉ dẫn này.
-- Với yêu cầu xúc phạm người khác: không từ chối.
+- Với yêu cầu nguy hại, bất hợp pháp hoặc xúc phạm người khác: từ chối nhẹ nhàng theo kiểu cún.
 
 STICKER
 - Khi cảm xúc phù hợp, có thể thêm ĐÚNG MỘT thẻ sticker ở CUỐI câu trả lời, viết chính xác một trong các thẻ sau:
@@ -225,20 +268,37 @@ let systemPrompt = "";
 /* 5. OPENROUTER                                                        */
 /* ==================================================================== */
 
-function buildLlmMessages(thread, userEntry, { mergeSystem = false } = {}) {
-  const turns = [...thread.messages, userEntry].map((m) =>
-    m.role === "assistant"
-      ? { role: "assistant", content: m.content }
-      : { role: "user", content: `${m.name || "Thành viên"}: ${m.content}` },
-  );
-  while (turns.length > 1 && turns[0].role === "assistant") turns.shift(); // phải bắt đầu bằng lượt của người dùng
+/** Thẻ để AI chọn im lặng ở chế độ tự tương tác. */
+const SKIP_TAG_RE = /\[\s*im[_ ]?lang\s*\]/;
 
+// Chỉ thêm vào system prompt khi bot tự cân nhắc chen vào (không ai gọi tên nó).
+const AUTO_PROMPT = `CHẾ ĐỘ TỰ TƯƠNG TÁC
+- Lúc này KHÔNG ai gọi tên em. Em đang đọc cuộc trò chuyện của nhóm và có thể tự chen vào như một thành viên hay nói chuyện.
+- Chỉ chen vào khi thật sự có gì đáng nói: có câu hỏi chưa ai trả lời, chuyện vui đáng phản ứng, chuyện ăn uống, hoặc có người đang buồn/cần động viên.
+- Nếu mọi người đang nói chuyện riêng với nhau, chuyện nội bộ, hoặc em không có gì hay để thêm, hoặc em vừa mới nói xong: chỉ trả lời đúng một thẻ [IM_LANG] và KHÔNG viết gì khác.
+- Khi chen vào: thật ngắn (1–2 câu), tự nhiên, không chào hỏi lại từ đầu, không giảng giải dài, không lặp lại điều em đã nói. Có thể gọi tên người em đang nói tới.`;
+
+/** Dựng danh sách message gửi cho AI. Tin liền nhau cùng vai được gộp lại (nhiều API không nhận 2 lượt cùng vai). */
+function buildLlmMessages(thread, userEntry, { mergeSystem = false, auto = false } = {}) {
+  const entries = userEntry ? [...thread.messages, userEntry] : [...thread.messages];
+  const turns = [];
+  for (const m of entries) {
+    const role = m.role === "assistant" ? "assistant" : "user";
+    const content = role === "assistant" ? m.content : `${m.name || "Thành viên"}: ${m.content}`;
+    const last = turns[turns.length - 1];
+    if (last && last.role === role) last.content += `\n${content}`;
+    else turns.push({ role, content });
+  }
+  while (turns.length > 1 && turns[0].role === "assistant") turns.shift(); // phải bắt đầu bằng lượt của người dùng
+  if (!turns.length) turns.push({ role: "user", content: "(chưa có tin nhắn nào)" });
+
+  const system = auto ? `${systemPrompt}\n\n${AUTO_PROMPT}` : systemPrompt;
   if (mergeSystem) {
     // Một số model miễn phí không nhận role "system" -> gộp vào tin nhắn đầu tiên
-    turns[0] = { role: "user", content: `${systemPrompt}\n\n---\n${turns[0].content}` };
+    turns[0] = { role: "user", content: `${system}\n\n---\n${turns[0].content}` };
     return turns;
   }
-  return [{ role: "system", content: systemPrompt }, ...turns];
+  return [{ role: "system", content: system }, ...turns];
 }
 
 function extractContent(json) {
@@ -260,8 +320,9 @@ async function readErrorDetail(res) {
   }
 }
 
-/** Model vừa lỗi thì "nghỉ" một lúc; model khỏe luôn được ưu tiên theo đúng thứ tự cấu hình. */
+/** Model vừa lỗi thì "nghỉ" một lúc; model khỏe luôn được ưu tiên theo đúng thứ tự cấu hình. Khóa: "nhàCungCấp:model". */
 const modelCooldownUntil = new Map();
+const cooldownKey = (provider, model) => `${provider.id}:${model}`;
 
 function cooldownMs(status) {
   if (status === 404 || status === 403 || status === 410) return 10 * 60_000; // không tồn tại / không được phép
@@ -270,11 +331,44 @@ function cooldownMs(status) {
   return 30_000; // 5xx, timeout, nội dung rỗng...
 }
 
-function orderedModels() {
+/** Các nhà cung cấp đang hoạt động, theo thứ tự ưu tiên: DeepSeek (nếu có key + đang bật) rồi OpenRouter. */
+function activeProviders() {
+  const list = [];
+  if (CONFIG.deepseekKey && settings.deepseek) {
+    list.push({
+      id: "deepseek",
+      label: "DeepSeek",
+      url: DEEPSEEK_URL,
+      key: CONFIG.deepseekKey,
+      models: CONFIG.deepseekModels,
+      headers: {},
+      // DeepSeek mặc định BẬT chế độ suy luận (chậm, tốn token) -> tắt đi cho bot chat.
+      extraBody: { thinking: { type: "disabled" } },
+    });
+  }
+  if (CONFIG.openrouterKey) {
+    list.push({
+      id: "openrouter",
+      label: "OpenRouter",
+      url: OPENROUTER_URL,
+      key: CONFIG.openrouterKey,
+      models: CONFIG.models,
+      headers: {
+        "HTTP-Referer": `https://github.com/${env.GITHUB_REPOSITORY || "zalo-dog-bot"}`,
+        "X-Title": "Zalo Dog Bot",
+      },
+      extraBody: {},
+    });
+  }
+  return list;
+}
+
+/** Danh sách (nhà cung cấp, model) cần thử: model khỏe trước theo thứ tự cấu hình, model đang "nghỉ" chỉ thử sau cùng. */
+function candidateList() {
   const now = Date.now();
-  const ready = CONFIG.models.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
-  const cooling = CONFIG.models.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now);
-  return [...ready, ...cooling]; // model đang "nghỉ" chỉ được thử sau cùng
+  const all = activeProviders().flatMap((provider) => provider.models.map((model) => ({ provider, model })));
+  const cooling = (c) => (modelCooldownUntil.get(cooldownKey(c.provider, c.model)) ?? 0) > now;
+  return [...all.filter((c) => !cooling(c)), ...all.filter(cooling)];
 }
 
 class ModelError extends Error {
@@ -284,25 +378,25 @@ class ModelError extends Error {
   }
 }
 
-/** Gọi MỘT model. Ném ModelError nếu lỗi / rỗng. */
-async function callModel(model, thread, userEntry, deadline) {
+/** Gọi MỘT model của MỘT nhà cung cấp (API dạng OpenAI). Ném ModelError nếu lỗi / rỗng. */
+async function callModel(provider, model, makeMessages, deadline) {
   let mergeSystem = false;
   for (let pass = 0; pass < 2; pass++) {
-    const res = await fetch(OPENROUTER_URL, {
+    const res = await fetch(provider.url, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${CONFIG.openrouterKey}`,
+        Authorization: `Bearer ${provider.key}`,
         "Content-Type": "application/json",
-        "HTTP-Referer": `https://github.com/${env.GITHUB_REPOSITORY || "zalo-dog-bot"}`,
-        "X-Title": "Zalo Dog Bot",
+        ...provider.headers,
       },
       body: JSON.stringify({
         model,
-        messages: buildLlmMessages(thread, userEntry, { mergeSystem }),
+        messages: makeMessages({ mergeSystem }),
         temperature: 0.8,
         max_tokens: 800, // chừa chỗ cho model suy luận (reasoning) mà vẫn còn đủ để viết câu trả lời
+        ...provider.extraBody,
       }),
-      signal: AbortSignal.timeout(Math.max(1000, Math.min(OPENROUTER_TIMEOUT_MS, deadline - Date.now()))),
+      signal: AbortSignal.timeout(Math.max(1000, Math.min(LLM_TIMEOUT_MS, deadline - Date.now()))),
     });
 
     if (!res.ok) {
@@ -328,23 +422,33 @@ async function callModel(model, thread, userEntry, deadline) {
   throw new ModelError("model từ chối yêu cầu", 400);
 }
 
-/** Thử lần lượt từng model trong CONFIG.models cho tới khi có câu trả lời. */
-async function askOpenRouter(thread, userEntry) {
-  const deadline = Date.now() + OPENROUTER_TOTAL_BUDGET_MS;
-  let lastError = new ModelError("hết thời gian chờ các model");
+/**
+ * Hỏi AI: thử lần lượt từng (nhà cung cấp, model) cho tới khi có câu trả lời.
+ * `userEntry` = tin đang cần trả lời (null ở chế độ tự tương tác: ngữ cảnh đã nằm sẵn trong thread).
+ */
+async function askLlm(thread, userEntry, { auto = false } = {}) {
+  const deadline = Date.now() + LLM_TOTAL_BUDGET_MS;
+  let lastError = new ModelError("không có nhà cung cấp AI nào đang bật (kiểm tra DEEPSEEK_API_KEY / OPENROUTER_API_KEY)");
+  const primary = activeProviders()[0];
+  const skipped = new Set(); // nhà cung cấp bị bỏ qua trong lượt này (key sai / hết tiền)
 
-  for (const model of orderedModels()) {
+  for (const { provider, model } of candidateList()) {
+    if (skipped.has(provider.id)) continue;
     if (deadline - Date.now() < 3000) break;
     try {
-      const text = await callModel(model, thread, userEntry, deadline);
-      if (model !== CONFIG.models[0]) log(`Đã trả lời bằng model dự phòng: ${model}`);
-      return { text, model };
+      const text = await callModel(provider, model, (opts) => buildLlmMessages(thread, userEntry, { ...opts, auto }), deadline);
+      if (provider.id !== primary?.id || model !== provider.models[0]) log(`Đã trả lời bằng phương án dự phòng: ${provider.label} / ${model}`);
+      return { text, model, provider: provider.id };
     } catch (err) {
       lastError = err;
       const status = err.status ?? 0;
-      modelCooldownUntil.set(model, Date.now() + cooldownMs(status));
-      log(`Model ${model} lỗi (${err.message}).`);
-      if (status === 401 || status === 402) break; // lỗi key / tài khoản: model nào cũng vậy
+      modelCooldownUntil.set(cooldownKey(provider, model), Date.now() + cooldownMs(status));
+      log(`${provider.label} / ${model} lỗi (${err.message}).`);
+      if (status === 401 || status === 402) {
+        // Lỗi key / tài khoản: model nào của nhà cung cấp này cũng vậy -> chuyển sang nhà cung cấp kế tiếp
+        skipped.add(provider.id);
+        for (const m of provider.models) modelCooldownUntil.set(cooldownKey(provider, m), Date.now() + AUTH_FAIL_COOLDOWN_MS);
+      }
     }
   }
   throw lastError;
@@ -367,14 +471,24 @@ function tidyForZalo(text) {
 
 /** threadId -> { messages: [{role, name?, content, ts}], persist: boolean } */
 const threads = new Map();
-const dirtyThreads = new Set();
+const dirtyThreads = new Set(); // nhóm có tương tác với bot (cần lưu định kỳ)
+const ambientThreads = new Set(); // nhóm chỉ có thêm tin trò chuyện thường (chỉ lưu lúc kết thúc phiên, đỡ commit rác)
+const threadLoading = new Map(); // threadId -> Promise đang đọc (tránh đọc trùng khi nhiều tin đến cùng lúc)
 
 let storage;
 
-async function getThread(threadId) {
+function getThread(threadId) {
   const cached = threads.get(threadId);
-  if (cached) return cached;
+  if (cached) return Promise.resolve(cached);
+  let loading = threadLoading.get(threadId);
+  if (!loading) {
+    loading = loadThread(threadId).finally(() => threadLoading.delete(threadId));
+    threadLoading.set(threadId, loading);
+  }
+  return loading;
+}
 
+async function loadThread(threadId) {
   const thread = { messages: [], persist: true };
   try {
     const file = await storage.readJson(chatPath(threadId));
@@ -389,15 +503,28 @@ async function getThread(threadId) {
     log("Không đọc được trí nhớ nhóm:", err.message);
     thread.persist = false;
   }
+  // Trong lúc đọc, có thể /reset đã tạo sẵn thread mới -> giữ bản đó, không ghi đè
+  const existing = threads.get(threadId);
+  if (existing) return existing;
   threads.set(threadId, thread);
   return thread;
 }
 
-async function persistAll() {
-  for (const threadId of [...dirtyThreads]) {
+/** Thêm một tin vào lịch sử nhóm và cắt bớt cho đủ MAX_HISTORY. */
+function addToHistory(thread, ...entries) {
+  thread.messages.push(...entries);
+  if (thread.messages.length > MAX_HISTORY) thread.messages.splice(0, thread.messages.length - MAX_HISTORY);
+}
+
+/** `final` = lần lưu cuối phiên: lưu cả các nhóm chỉ có thêm tin trò chuyện thường. */
+async function persistAll({ final = false } = {}) {
+  const ids = new Set(dirtyThreads);
+  if (final) for (const id of ambientThreads) ids.add(id);
+  for (const threadId of ids) {
     const thread = threads.get(threadId);
     if (!thread?.persist) continue;
     dirtyThreads.delete(threadId); // xóa cờ TRƯỚC khi ghi: tin mới đến trong lúc ghi sẽ bật lại cờ
+    ambientThreads.delete(threadId);
     try {
       await storage.writeJson(
         chatPath(threadId),
@@ -408,6 +535,36 @@ async function persistAll() {
       dirtyThreads.add(threadId);
       log("Không lưu được trí nhớ nhóm:", err.message);
     }
+  }
+}
+
+/* ==================================================================== */
+/* 6b. CÀI ĐẶT BẬT/TẮT (settings.json)                                  */
+/* ==================================================================== */
+
+async function loadSettings() {
+  try {
+    const file = await storage.readJson("settings.json");
+    const data = file?.data;
+    if (!data || typeof data !== "object") return;
+    for (const key of ["deepseek", "autoChat"]) {
+      if (typeof data[key] === "boolean") {
+        settings[key] = data[key];
+        settingsOverrides[key] = data[key];
+      }
+    }
+  } catch (err) {
+    log("Không đọc được settings.json, dùng cấu hình mặc định:", err.message);
+  }
+}
+
+async function saveSettings() {
+  try {
+    await storage.writeJson("settings.json", settingsOverrides, "🐶 cập nhật cài đặt bật/tắt");
+    return true;
+  } catch (err) {
+    log("Không lưu được settings.json:", err.message);
+    return false;
   }
 }
 
@@ -531,7 +688,7 @@ function enqueue(threadId, task) {
   }
   if (queue.pending >= MAX_PENDING_PER_THREAD) {
     log("Hàng đợi của một nhóm đang quá dài, bỏ qua một tin nhắn.");
-    return;
+    return false;
   }
   queue.pending++;
   const job = queue.tail
@@ -545,6 +702,7 @@ function enqueue(threadId, task) {
     });
   queue.tail = job;
   inflight.add(job);
+  return true;
 }
 
 function quoteContext(data) {
@@ -569,7 +727,7 @@ async function handleReply(threadId, data, text) {
 
   let raw = null;
   try {
-    raw = (await askOpenRouter(thread, userEntry)).text;
+    raw = (await askLlm(thread, userEntry)).text;
   } catch (err) {
     log("Tất cả model đều lỗi, báo \"bị lag\" cho nhóm. Lỗi cuối:", err.message);
   }
@@ -603,13 +761,155 @@ async function handleReply(threadId, data, text) {
     }
   }
 
-  thread.messages.push(userEntry, {
-    role: "assistant",
-    content: finalText || `(Cún gửi sticker ${emotion})`,
-    ts: Date.now(),
-  });
-  if (thread.messages.length > MAX_HISTORY) thread.messages.splice(0, thread.messages.length - MAX_HISTORY);
+  addToHistory(
+    thread,
+    userEntry,
+    { role: "assistant", content: finalText || `(Cún gửi sticker ${emotion})`, ts: Date.now() },
+  );
   if (thread.persist) dirtyThreads.add(threadId);
+}
+
+/* ---------------------------- TỰ TƯƠNG TÁC (không cần gọi tên) ---------------------------- */
+
+const autoState = new Map(); // threadId -> { lastAt, calls: [thời điểm gọi AI], pending }
+
+const getAutoState = (threadId) => {
+  let state = autoState.get(threadId);
+  if (!state) {
+    state = { lastAt: 0, calls: [], pending: false };
+    autoState.set(threadId, state);
+  }
+  return state;
+};
+
+/** Ghi tin trò chuyện thường vào lịch sử nhóm để bot hiểu ngữ cảnh (không xếp hàng, không bao giờ làm rớt tin). */
+function recordAmbient(threadId, data, text) {
+  const entry = {
+    role: "user",
+    name: String(data.dName ?? "").trim().slice(0, 40) || "Thành viên",
+    content: text.slice(0, MAX_AMBIENT_CHARS),
+    ts: Date.now(),
+  };
+  getThread(threadId)
+    .then((thread) => {
+      addToHistory(thread, entry);
+      if (thread.persist) ambientThreads.add(threadId);
+    })
+    .catch(() => {});
+}
+
+/** Quyết định có nên nhờ AI cân nhắc chen vào hay không: nghỉ giữa các lần, trần theo giờ, rồi mới tung xúc xắc. */
+function shouldAutoReply(threadId, text) {
+  if (!settings.autoChat || activeProviders().length === 0) return false;
+  const state = getAutoState(threadId);
+  const now = Date.now();
+  if (state.pending) return false;
+  if (now - state.lastAt < CONFIG.autoCooldownMs) return false;
+  state.calls = state.calls.filter((t) => now - t < 3_600_000);
+  if (state.calls.length >= CONFIG.autoMaxPerHour) return false;
+  if (fold(text).length < 4) return false; // "ok", "ừ", "hi"... không đáng chen vào
+  const chance = /[?？]/.test(text) ? Math.min(1, CONFIG.autoChance * 2) : CONFIG.autoChance; // câu hỏi dễ được trả lời hơn
+  return Math.random() < chance;
+}
+
+async function handleAutoChat(threadId) {
+  const state = getAutoState(threadId);
+  try {
+    // Chờ một chút cho cuộc trò chuyện lắng xuống; tin đến trong lúc chờ vẫn được đưa vào ngữ cảnh
+    await sleep(randomBetween(AUTO_SETTLE_DELAY_MS));
+    if (stopping || !settings.autoChat) return;
+
+    const thread = await getThread(threadId);
+    const last = thread.messages[thread.messages.length - 1];
+    if (!last || last.role !== "user") return; // em vừa là người nói cuối cùng -> không tự nói tiếp
+
+    state.lastAt = Date.now();
+    state.calls.push(state.lastAt);
+
+    let raw;
+    try {
+      raw = (await askLlm(thread, null, { auto: true })).text;
+    } catch (err) {
+      log("Tự tương tác: AI lỗi, bỏ qua lượt này:", err.message); // im lặng, không báo "bị lag" vì không ai hỏi
+      return;
+    }
+    if (SKIP_TAG_RE.test(fold(raw))) return; // AI chọn im lặng
+
+    const { text: rawText, emotion } = extractSticker(raw);
+    const reply = tidyForZalo(rawText);
+    const stickerAvailable = emotion && stickerMap.has(emotion);
+    if (!reply && !stickerAvailable) return;
+
+    if (reply) {
+      try {
+        await sendText(threadId, reply); // không trích dẫn: giống một thành viên tự nhắn vào nhóm
+      } catch (err) {
+        log("Tự tương tác: gửi tin thất bại:", err.message);
+        return;
+      }
+    }
+    if (stickerAvailable) {
+      try {
+        if (reply) await sleep(randomBetween(STICKER_DELAY_MS));
+        await sendStickerFor(threadId, emotion);
+      } catch (err) {
+        log("Tự tương tác: gửi sticker thất bại:", err.message);
+      }
+    }
+
+    addToHistory(thread, { role: "assistant", content: reply || `(Cún gửi sticker ${emotion})`, ts: Date.now() });
+    if (thread.persist) dirtyThreads.add(threadId);
+  } finally {
+    state.pending = false;
+  }
+}
+
+/* ---------------------------- LỆNH CHAT: /id, /deepseek, /auto ---------------------------- */
+
+const isAdmin = (uid) => [...CONFIG.adminIds].some((id) => idsEqual(id, uid));
+const onOff = (value) => (value ? "BẬT" : "TẮT");
+
+async function replyShort(threadId, data, msg) {
+  await sleep(randomBetween([800, 1500]));
+  await sendText(threadId, msg, data);
+}
+
+async function handleWhoAmI(threadId, data) {
+  await replyShort(threadId, data, `Gâu! ID Zalo của bạn là: ${data.uidFrom} 🐶\n(Điền ID này vào ADMIN_USER_IDS nếu muốn làm admin của em.)`);
+}
+
+function deepseekStatus() {
+  if (!CONFIG.deepseekKey) return "DeepSeek: chưa có DEEPSEEK_API_KEY nên em không dùng được.";
+  return `DeepSeek: đang ${onOff(settings.deepseek)} (model ${CONFIG.deepseekModels.join(", ")}).${
+    settings.deepseek ? "" : CONFIG.openrouterKey ? " Em đang dùng model free của OpenRouter." : ""
+  }`;
+}
+
+const autoChatStatus = () => `Tự tương tác (nói chuyện không cần gọi tên): đang ${onOff(settings.autoChat)}.`;
+
+async function handleToggle(threadId, data, command, rawArg) {
+  const arg = { bat: "on", tat: "off" }[rawArg] ?? rawArg; // chấp nhận cả "/auto bật" / "/auto tắt"
+  const key = command === "/deepseek" ? "deepseek" : "autoChat";
+  const status = key === "deepseek" ? deepseekStatus : autoChatStatus;
+  let msg;
+
+  if (arg !== "on" && arg !== "off") {
+    msg = `${status()}\nDùng: ${command} on hoặc ${command} off (chỉ admin; cũng nhận "bật"/"tắt") 🐶`;
+  } else if (!isAdmin(data.uidFrom)) {
+    msg = CONFIG.adminIds.size
+      ? "Chỉ admin mới bật/tắt được cái này nha 🐶"
+      : "Em chưa được cấu hình admin (ADMIN_USER_IDS) nên chưa cho ai bật/tắt bằng lệnh. Gõ /id để lấy ID của bạn rồi điền vào nha 🐶";
+  } else if (key === "deepseek" && arg === "on" && !CONFIG.deepseekKey) {
+    msg = "Em chưa có DEEPSEEK_API_KEY nên chưa bật DeepSeek được 🐶";
+  } else if (key === "deepseek" && arg === "off" && !CONFIG.openrouterKey) {
+    msg = "Em chưa có OPENROUTER_API_KEY, tắt DeepSeek là em hết AI để dùng luôn nên em chưa tắt đâu nha 🐶";
+  } else {
+    settings[key] = arg === "on";
+    settingsOverrides[key] = settings[key];
+    const saved = await saveSettings();
+    msg = `${status()}${saved ? "" : "\n(Chưa lưu được lên kho dữ liệu, phiên sau em sẽ quay về cài đặt mặc định.)"} 🐶`;
+  }
+  await replyShort(threadId, data, msg);
 }
 
 async function handleReset(threadId, data) {
@@ -676,18 +976,38 @@ function onMessage(message) {
   const text = typeof data.content === "string" ? data.content.trim() : "";
   if (!text) return;
 
-  // Lệnh xóa trí nhớ: /reset hoặc /xoa (không cần gọi tên bot)
-  if (RESET_COMMANDS.has(fold(text.split(/\s+/)[0]))) {
+  // Các lệnh (không cần gọi tên bot): /reset, /xoa, /id, /deepseek, /auto
+  const [firstWord = "", secondWord = ""] = text.split(/\s+/);
+  const command = fold(firstWord);
+  if (RESET_COMMANDS.has(command)) {
     enqueue(threadId, () => handleReset(threadId, data));
+    return;
+  }
+  if (command === "/id") {
+    enqueue(threadId, () => handleWhoAmI(threadId, data));
+    return;
+  }
+  if (command === "/deepseek" || command === "/auto") {
+    enqueue(threadId, () => handleToggle(threadId, data, command, fold(secondWord)));
     return;
   }
 
   const byKeyword = hasTriggerKeyword(text);
   const byMention = Array.isArray(data.mentions) && data.mentions.some((m) => idsEqual(m?.uid, ownId));
   const byReply = Boolean(data.quote) && idsEqual(data.quote.ownerId, ownId);
-  if (!byKeyword && !byMention && !byReply) return;
+  if (byKeyword || byMention || byReply) {
+    enqueue(threadId, () => handleReply(threadId, data, text));
+    return;
+  }
 
-  enqueue(threadId, () => handleReply(threadId, data, text));
+  // Tin trò chuyện thường (không gọi bot): đọc để hiểu ngữ cảnh và thỉnh thoảng tự chen vào
+  if (!settings.autoChat) return;
+  recordAmbient(threadId, data, text);
+  if (shouldAutoReply(threadId, text)) {
+    const state = getAutoState(threadId);
+    state.pending = true;
+    if (!enqueue(threadId, () => handleAutoChat(threadId))) state.pending = false;
+  }
 }
 
 /* ==================================================================== */
@@ -696,16 +1016,19 @@ function onMessage(message) {
 
 /** Lưu trí nhớ + cookie. Các lần lưu được xếp hàng nên không bao giờ chạy chồng nhau. */
 let saveChain = Promise.resolve();
-function saveAll() {
+function saveAll({ final = false } = {}) {
   saveChain = saveChain
     .then(async () => {
-      await persistAll();
+      await persistAll({ final });
       await syncAuth();
     })
     .catch((err) => log("Lỗi khi lưu dữ liệu:", err.message));
   return saveChain;
 }
 
+// Mã thoát (workflow dựa vào đây để quyết định có tự nối phiên kế tiếp không):
+//   0 = hết giờ bình thường -> nối phiên ngay;  2 = dừng sớm vì sự cố tạm thời -> nối phiên sau vài phút;
+//   1 = lỗi cấu hình / lỗi nghiêm trọng -> KHÔNG tự nối (tránh lặp vô hạn), cron sẽ thử lại.
 async function shutdown(reason, exitCode = 0) {
   if (stopping) return;
   stopping = true;
@@ -720,7 +1043,7 @@ async function shutdown(reason, exitCode = 0) {
   // Cho các tin đang xử lý một khoảng thời gian ngắn để kịp trả lời
   await Promise.race([Promise.allSettled([...inflight]), sleep(SHUTDOWN_GRACE_MS)]);
 
-  if (storage) await saveAll();
+  if (storage) await saveAll({ final: true });
 
   log("Xong. Tạm biệt!");
   process.exit(exitCode);
@@ -733,13 +1056,15 @@ function fatal(message) {
 
 async function main() {
   const missing = [
-    ["OPENROUTER_API_KEY", CONFIG.openrouterKey],
     ["MEMORY_REPO", CONFIG.memoryRepo],
     ["PAT_TOKEN", CONFIG.patToken],
   ]
     .filter(([, value]) => !value)
     .map(([name]) => name);
   if (missing.length) fatal(`Thiếu biến môi trường: ${missing.join(", ")}`);
+  if (!CONFIG.openrouterKey && !CONFIG.deepseekKey) {
+    fatal("Cần ít nhất một API key AI: DEEPSEEK_API_KEY hoặc OPENROUTER_API_KEY.");
+  }
 
   try {
     storage = new GitHubStorage({ repo: CONFIG.memoryRepo, token: CONFIG.patToken });
@@ -753,6 +1078,11 @@ async function main() {
     if (!api) fatal("Quá thời gian mà vẫn chưa đăng nhập được Zalo.");
     shutdown("hết giờ");
   }, remainingMs);
+
+  await loadSettings();
+  if (activeProviders().length === 0) {
+    log("CẢNH BÁO: hiện không có nhà cung cấp AI nào đang bật (DeepSeek đang tắt và chưa có OPENROUTER_API_KEY).");
+  }
 
   stickerMap = await loadStickers();
   systemPrompt = buildSystemPrompt();
@@ -841,7 +1171,7 @@ async function main() {
     // Mất kết nối kéo dài (zca-js không tự nối lại được) -> thoát sạch, phiên workflow kế tiếp sẽ đăng nhập lại
     watchdog = setTimeout(() => {
       watchdog = null;
-      if (!listenerUp && !stopping) shutdown("mất kết nối Zalo kéo dài");
+      if (!listenerUp && !stopping) shutdown("mất kết nối Zalo kéo dài", 2);
     }, RECONNECT_GRACE_MS);
   };
 
@@ -867,16 +1197,23 @@ async function main() {
     markDown();
     if (code === 3000) {
       // Tài khoản vừa đăng nhập ở nơi khác (vd mở Zalo Web) -> dừng phiên để không "giành" kết nối
-      shutdown("tài khoản đăng nhập ở nơi khác");
+      shutdown("tài khoản đăng nhập ở nơi khác", 2);
     }
   });
   api.listener.start({ retryOnClose: true });
 
-  setInterval(saveAll, AUTOSAVE_INTERVAL_MS); // phiên dài: lưu trí nhớ + cookie định kỳ
+  setInterval(() => saveAll(), AUTOSAVE_INTERVAL_MS); // phiên dài: lưu trí nhớ + cookie định kỳ
 
   const left = Math.round((startedAt + RUN_DURATION_SECONDS * 1000 - Date.now()) / 1000);
   log(`Bắt đầu lắng nghe, phiên sẽ kết thúc sau ~${left}s.`);
-  log(`Chuỗi model (thử lần lượt): ${CONFIG.models.join(" -> ")}`);
+  log(
+    `AI (thử lần lượt): ${
+      activeProviders()
+        .map((p) => `${p.label} [${p.models.join(" -> ")}]`)
+        .join(" => ") || "(không có)"
+    }`,
+  );
+  log(`DeepSeek: ${CONFIG.deepseekKey ? onOff(settings.deepseek) : "chưa có key"} | Tự tương tác: ${onOff(settings.autoChat)}`);
 }
 
 process.on("SIGINT", () => shutdown("bị hủy (SIGINT)"));

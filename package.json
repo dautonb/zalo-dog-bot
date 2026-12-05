@@ -1,7 +1,7 @@
 {
   "name": "zalo-dog-bot",
   "version": "1.0.0",
-  "description": "Zalo Group AI Bot đóng vai chú chó (zca-js + OpenRouter), chạy theo phiên trên GitHub Actions",
+  "description": "Zalo Group AI Bot đóng vai chú chó (zca-js + DeepSeek/OpenRouter), tự tương tác, chạy theo phiên trên GitHub Actions",
   "private": true,
   "type": "module",
   "main": "index.js",

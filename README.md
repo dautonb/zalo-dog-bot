@@ -3,14 +3,15 @@
 Bot AI trong nhóm Zalo đóng vai chú chó **Cún** (thông minh, trung thành, lầy lội, hay vòi đu đủ và xoong cám).
 
 - Giao tiếp trực tiếp với Zalo Web bằng thư viện [`zca-js`](https://www.npmjs.com/package/zca-js) (không cần mở trình duyệt).
-- Trả lời bằng các model miễn phí của [OpenRouter](https://openrouter.ai), **thử lần lượt** (xem mục 5): `particle-ai/particle-1:free` → `baidu/ernie-5.5-flash-preview:free` → `nvidia/nemotron-3-ultra-550b-a55b:free` → `nvidia/nemotron-3.5-lightning:free` → `nvidia/nemotron-3.5-super-vl:free`.
-- Chạy **theo phiên 20400 giây (5 giờ 40 phút)** trên GitHub Actions; phiên mới tự nối tiếp ngay khi phiên cũ kết thúc.
+- Trả lời bằng **DeepSeek** (có thể **bật/tắt** bằng biến hoặc lệnh chat, xem mục 5b), và dự phòng bằng các model miễn phí của [OpenRouter](https://openrouter.ai), **thử lần lượt** (xem mục 5): `particle-ai/particle-1:free` → `baidu/ernie-5.5-flash-preview:free` → `nvidia/nemotron-3-ultra-550b-a55b:free` → `nvidia/nemotron-3.5-lightning:free` → `nvidia/nemotron-3.5-super-vl:free`.
+- **Tự tương tác**: không cần gọi tên hay @tag, bot đọc cuộc trò chuyện và thỉnh thoảng tự chen vào như một thành viên (có giới hạn tần suất, bật/tắt được; xem mục 5c).
+- Chạy **theo phiên 20400 giây (5 giờ 40 phút)** trên GitHub Actions; hết phiên, job **tự gọi phiên kế tiếp** nên bot online liên tục mà không phụ thuộc vào cron của GitHub (xem mục 6).
 - **Mã nguồn công khai, dữ liệu riêng tư**: cookie đăng nhập và trí nhớ hội thoại nằm trong một repo *private* riêng.
 
 ```
 ┌─────────────── Repo PUBLIC (repo này) ───────────────┐        ┌────── Repo PRIVATE (zalo-dog-memory) ──────┐
 │ index.js, githubStorage.js, workflow, stickers.json  │        │ auth.json            (cookie, imei, UA)    │
-│ Secrets: OPENROUTER_API_KEY, PAT_TOKEN, MEMORY_REPO  │ ◄────► │ chats/{threadId}.json (16 tin gần nhất)    │
+│ Secrets: *_API_KEY, PAT_TOKEN, MEMORY_REPO           │ ◄────► │ chats/{threadId}.json, settings.json       │
 └──────────────────────────────────────────────────────┘  API   └────────────────────────────────────────────┘
 ```
 
@@ -21,7 +22,7 @@ Bot AI trong nhóm Zalo đóng vai chú chó **Cún** (thông minh, trung thành
 1. **`zca-js` là thư viện không chính thức.** Việc tự động hóa tài khoản Zalo có thể vi phạm điều khoản sử dụng và có nguy cơ bị khóa tài khoản. Hãy dùng **một tài khoản Zalo phụ** dành riêng cho bot, không dùng tài khoản chính.
 2. **Đừng mở tài khoản của bot trên Zalo Web / máy tính khác khi bot đang chạy.** Zalo Web chỉ cho một kết nối tại một thời điểm; hai bên sẽ "giành" nhau và bot sẽ tự dừng phiên khi bị đá ra (mã đóng `3000`).
 3. **Log của GitHub Actions trên repo public là công khai.** Vì vậy bot không in nội dung tin nhắn, ID nhóm, cookie hay token ra log. Chỉ bật `LOG_IDS` khi cần lấy ID (xem mục 7) và **xóa run đó** sau khi xong.
-4. **GitHub tự vô hiệu hóa workflow `schedule` của repo public sau 60 ngày không có hoạt động** (commit, v.v.). Nếu bot ngừng chạy, vào tab *Actions* và bật lại workflow.
+4. **GitHub tự vô hiệu hóa workflow `schedule` của repo public sau 60 ngày không có hoạt động** (commit, v.v.), và cron của GitHub vốn hay bị trễ/bỏ lỡ. Vì vậy bot **không phụ thuộc cron**: mỗi phiên tự gọi phiên kế tiếp (mục 6). Nếu bot vẫn ngừng chạy, xem mục *"Bot không tự chạy"* ở mục 10.
 5. **Có khoảng trống ngắn giữa hai phiên** (khởi động runner, hoặc khi cron của GitHub trễ). Tin nhắn gửi trong lúc bot offline sẽ không được trả lời.
 6. **Chạy gần như liên tục 24/7 trên GitHub Actions có thể không phù hợp với điều khoản dịch vụ của GitHub** (Actions dành cho CI/CD; điều khoản hạn chế việc dùng cho mục đích không liên quan đến dự án phần mềm, ví dụ "serverless computing"). Bạn tự cân nhắc rủi ro; nếu cần chạy bền vững, hãy cân nhắc một VPS nhỏ.
 
@@ -33,7 +34,9 @@ Bạn cần:
 
 - Một tài khoản Zalo (nên là tài khoản phụ) đã **vào nhóm** muốn dùng bot.
 - Tài khoản GitHub.
-- API key của OpenRouter (`sk-or-v1-...`) tạo tại <https://openrouter.ai/keys>.
+- **Ít nhất một** API key AI:
+  - **DeepSeek** (`sk-...`) tạo tại <https://platform.deepseek.com/api_keys> (trả phí theo lượng dùng, cần nạp tiền), và/hoặc
+  - **OpenRouter** (`sk-or-v1-...`) tạo tại <https://openrouter.ai/keys> (dùng được các model free).
 
 ## 2. Tạo repo PRIVATE chứa dữ liệu
 
@@ -107,16 +110,26 @@ Khi `zca-js` làm mới cookie, bot sẽ tự ghi đè `auth.json` (giữ nguyê
 
 | Tên | Bắt buộc | Ý nghĩa |
 |---|---|---|
-| `OPENROUTER_API_KEY` | ✅ | API key OpenRouter (`sk-or-v1-...`) |
+| `DEEPSEEK_API_KEY` | ✅* | API key DeepSeek |
+| `OPENROUTER_API_KEY` | ✅* | API key OpenRouter (`sk-or-v1-...`) |
 | `MEMORY_REPO` | ✅ | Tên repo private, ví dụ `username/zalo-dog-memory` |
 | `PAT_TOKEN` | ✅ | Token có quyền Contents: Read and write với `MEMORY_REPO` |
+| `DEEPSEEK_ENABLED` | ➖ | `true` / `false`: bật / tắt DeepSeek. Mặc định: **có key thì bật** (xem mục 5b) |
+| `DEEPSEEK_MODEL` | ➖ | Mặc định `deepseek-flash`. Có thể đặt `deepseek-v4-pro`, hoặc nhiều model cách nhau bằng dấu phẩy (thử lần lượt) |
+| `ADMIN_USER_IDS` | ➖ | ID Zalo của admin (cách nhau bằng dấu phẩy), những người được dùng `/deepseek on\|off` và `/auto on\|off`. Gõ `/id` trong nhóm để lấy ID |
+| `AUTO_CHAT` | ➖ | `true` / `false`: bật / tắt tự tương tác không cần gọi tên. Mặc định `true` (xem mục 5c) |
+| `AUTO_CHAT_CHANCE` | ➖ | Xác suất bot cân nhắc chen vào mỗi tin, từ 0 đến 1. Mặc định `0.3` (tin có dấu `?` được nhân đôi) |
+| `AUTO_CHAT_COOLDOWN_SECONDS` | ➖ | Nghỉ tối thiểu giữa hai lần cân nhắc trong một nhóm. Mặc định `60` |
+| `AUTO_CHAT_MAX_PER_HOUR` | ➖ | Trần số lần gọi AI cho tự tương tác, mỗi nhóm mỗi giờ. Mặc định `10` |
 | `TARGET_GROUP_IDS` | ➖ | ID các nhóm được phép, cách nhau bằng dấu phẩy. **Để trống = nhận mọi nhóm** |
 | `BOT_TRIGGER_PREFIX` | ➖ | Từ khóa gọi bot, nhiều từ cách nhau bằng dấu phẩy, ví dụ `cún ơi,@cún`. Mặc định `cún ơi` |
 | `OPENROUTER_MODEL` | ➖ | Một hoặc **nhiều model cách nhau bằng dấu phẩy** (thử lần lượt từ trái sang phải). Để trống = dùng chuỗi mặc định ở dưới |
 
-Ba biến tùy chọn cuối cũng có thể đặt trong tab *Variables* thay vì *Secrets*.
+\* Cần **ít nhất một** trong hai API key. Chỉ có `OPENROUTER_API_KEY` thì chạy như phiên bản cũ.
 
-**Chuỗi model mặc định** (khi để trống `OPENROUTER_MODEL`):
+Các mục ➖ (trừ `TARGET_GROUP_IDS`) có thể đặt ở tab *Secrets* **hoặc** tab *Variables*; các giá trị không bí mật nên để ở *Variables* cho dễ xem và sửa. Hai API key và `TARGET_GROUP_IDS` chỉ đọc từ *Secrets*.
+
+**Chuỗi model OpenRouter mặc định** (khi để trống `OPENROUTER_MODEL`):
 
 1. `particle-ai/particle-1:free`
 2. `baidu/ernie-5.5-flash-preview:free`
@@ -124,20 +137,64 @@ Ba biến tùy chọn cuối cũng có thể đặt trong tab *Variables* thay v
 4. `nvidia/nemotron-3.5-lightning:free`
 5. `nvidia/nemotron-3.5-super-vl:free`
 
-Cách hoạt động: mỗi câu hỏi được gửi cho model số 1; nếu lỗi (hết lượt, không tồn tại, quá 20 giây, trả về rỗng...) bot chuyển sang model kế tiếp, tối đa 60 giây cho cả chuỗi. Model vừa lỗi sẽ được cho "nghỉ" một lúc (30 giây đến 10 phút tùy loại lỗi) để các câu hỏi sau không mất thời gian thử lại ngay; model khỏe luôn được ưu tiên theo đúng thứ tự trên. Nếu mọi model đều lỗi, bot nhắn "bị lag" trong nhóm. Slug nào bị sai hoặc bị OpenRouter gỡ bỏ sẽ tự bị bỏ qua, bạn chỉ cần sửa lại secret `OPENROUTER_MODEL` (danh sách model free hiện hành: <https://openrouter.ai/models?q=free>).
+Cách hoạt động: nếu DeepSeek đang bật thì mỗi câu hỏi được gửi cho DeepSeek trước, sau đó mới tới chuỗi OpenRouter. Với OpenRouter, câu hỏi được gửi cho model số 1; nếu lỗi (hết lượt, không tồn tại, quá 20 giây, trả về rỗng...) bot chuyển sang model kế tiếp, tối đa 60 giây cho cả chuỗi. Model vừa lỗi sẽ được cho "nghỉ" một lúc (30 giây đến 10 phút tùy loại lỗi) để các câu hỏi sau không mất thời gian thử lại ngay; model khỏe luôn được ưu tiên theo đúng thứ tự trên. Nếu mọi model đều lỗi, bot nhắn "bị lag" trong nhóm. Slug nào bị sai hoặc bị OpenRouter gỡ bỏ sẽ tự bị bỏ qua, bạn chỉ cần sửa lại secret `OPENROUTER_MODEL` (danh sách model free hiện hành: <https://openrouter.ai/models?q=free>).
+
+## 5b. DeepSeek: bật / tắt
+
+- Thêm secret `DEEPSEEK_API_KEY`. Có key thì DeepSeek **tự bật** và được ưu tiên số 1; nếu DeepSeek lỗi (hết tiền, sai key, quá tải...) bot tự chuyển sang OpenRouter, nên không bị "câm". Gặp lỗi 401/402, bot nghỉ DeepSeek 10 phút rồi mới thử lại.
+- Bot gọi DeepSeek với **chế độ suy luận (thinking) TẮT** (DeepSeek mặc định bật chế độ này, rất chậm và tốn token), model mặc định `deepseek-flash`.
+- Có **hai cách bật/tắt**:
+  1. **Bằng biến** `DEEPSEEK_ENABLED` = `true` / `false` (*Settings → Secrets and variables → Actions → Variables*). Có hiệu lực từ **phiên kế tiếp** (tối đa ~5 giờ 40 phút sau). Muốn có hiệu lực ngay, hãy *Cancel* run đang chạy; phiên mới sẽ khởi động lại sau vài phút nhờ cron dự phòng.
+  2. **Bằng lệnh chat, có hiệu lực ngay**: admin gõ `/deepseek off` hoặc `/deepseek on` trong nhóm (cũng nhận `bật` / `tắt`). Ai cũng có thể gõ `/deepseek` để xem trạng thái. Lựa chọn được lưu vào `settings.json` trong repo private nên **giữ nguyên qua các phiên**.
+- **Ưu tiên**: lệnh chat (`settings.json`) > biến `DEEPSEEK_ENABLED` > mặc định. Nếu đã từng dùng lệnh chat rồi sau đó đổi biến mà không thấy tác dụng, hãy xóa mục `deepseek` trong `settings.json` (hoặc xóa cả file) ở repo private.
+- **Làm admin**: trong nhóm gõ `/id`, bot trả về ID Zalo của bạn; điền ID đó vào `ADMIN_USER_IDS`. Chưa cấu hình admin thì không ai bật/tắt được bằng lệnh (xem trạng thái vẫn được).
+- Tắt DeepSeek mà không có `OPENROUTER_API_KEY` thì bot không còn AI nào để dùng, nên lệnh `/deepseek off` sẽ bị từ chối.
+
+## 5c. Tự tương tác (không cần gọi tên / tag)
+
+Mặc định (`AUTO_CHAT=true`), ngoài lúc được gọi tên, bot **đọc cuộc trò chuyện của nhóm** và thỉnh thoảng tự chen vào như một thành viên:
+
+- Với mỗi tin thường (không gọi bot), bot kiểm tra lần lượt: không đang bận → đã nghỉ đủ `AUTO_CHAT_COOLDOWN_SECONDS` → chưa chạm trần `AUTO_CHAT_MAX_PER_HOUR` → tin không quá ngắn (như "ok", "ừ") → tung xúc xắc theo `AUTO_CHAT_CHANCE` (tin có dấu `?` được nhân đôi xác suất).
+- Qua được các bước đó, bot chờ 3–6 giây cho cuộc trò chuyện lắng xuống rồi hỏi AI với toàn bộ ngữ cảnh gần đây. **AI được phép chọn im lặng** (trả thẻ `[IM_LANG]`) khi chuyện của mọi người không liên quan tới nó, nên bot không phải lúc nào cũng nói.
+- Tin tự chen vào gửi như tin nhắn thường (không trích dẫn), ngắn 1–2 câu, và có thể kèm sticker như bình thường. Nếu AI lỗi, bot **im lặng** (không báo "bị lag" vì không ai hỏi).
+- Bot không bao giờ tự nói tiếp ngay sau tin của chính nó.
+- **Chi phí**: mỗi lần cân nhắc là một lần gọi AI (kể cả khi AI chọn im lặng). Mặc định tối đa 10 lần/giờ/nhóm. Với OpenRouter free, hạn mức mỗi ngày khá thấp, nên nếu thấy bot hay báo "bị lag" khi được gọi tên, hãy giảm `AUTO_CHAT_MAX_PER_HOUR` / `AUTO_CHAT_CHANCE`, dùng DeepSeek, hoặc tắt tự tương tác.
+- **Tắt / bật**: biến `AUTO_CHAT=false`, hoặc admin gõ `/auto off` / `/auto on` trong nhóm (có hiệu lực ngay và được lưu như `/deepseek`).
+- ⚠️ **Quyền riêng tư**: khi bật tự tương tác, bot **lưu các tin nhắn thường của nhóm** (cắt tối đa 400 ký tự/tin, giữ 30 tin gần nhất mỗi nhóm) vào repo private để làm ngữ cảnh, và **gửi chúng cho nhà cung cấp AI** (DeepSeek / OpenRouter) mỗi lần cân nhắc. Hãy báo cho thành viên trong nhóm biết. Muốn bot chỉ đọc tin gọi tên như trước, đặt `AUTO_CHAT=false`.
 
 ## 6. Chạy thử
 
-*Repo public → Actions → **Zalo Dog Bot** → Run workflow.* Mỗi phiên chạy ~5 giờ 40 phút. Cron `*/5` chỉ để xếp hàng phiên kế tiếp: nhờ `concurrency`, phiên mới sẽ tự chạy ngay khi phiên cũ kết thúc (các lần cron thừa hiện là *cancelled*, bình thường). Muốn tab Actions đỡ rối, bạn có thể đổi cron thành `0 * * * *` (mỗi giờ), kết quả không đổi.
+*Repo public → Actions → **Zalo Dog Bot** → Run workflow.* Chỉ cần bấm **một lần** để khởi động; từ đó bot tự duy trì.
 
-Nếu đang chạy mà cần **dừng bot**, hãy *Cancel workflow* (bot sẽ lưu dữ liệu rồi thoát) và vô hiệu hóa workflow, nếu không phiên đang xếp hàng sẽ tự chạy tiếp.
+**Cách bot chạy liên tục (không phụ thuộc cron):** mỗi phiên chạy ~5 giờ 40 phút. Hết phiên, bước cuối của job **tự kích hoạt phiên kế tiếp** (`gh workflow run`, dùng `GITHUB_TOKEN` với quyền `actions: write`; `workflow_dispatch` là sự kiện GitHub cho phép tự gọi lại như vậy). Nhờ `concurrency`, phiên mới xếp hàng và chạy ngay khi phiên cũ kết thúc, không bao giờ chạy chồng nhau. Bước này cũng gọi `gh workflow enable` để bật lại workflow nếu GitHub đã tự tắt (cố gắng tối đa, không bảo đảm).
 
-Trong nhóm Zalo, bot chỉ trả lời khi:
+| Bot thoát với... | Workflow làm gì |
+|---|---|
+| Hết giờ bình thường (mã 0) | Nối phiên kế tiếp **ngay** |
+| Dừng sớm vì sự cố tạm thời: mất kết nối Zalo kéo dài, hoặc tài khoản đăng nhập ở nơi khác (mã 2, run hiện màu đỏ) | Đợi 3 phút rồi nối phiên (tránh đăng nhập dồn dập) |
+| Lỗi cấu hình / cookie hết hạn / thiếu secret (mã 1), hoặc bạn bấm *Cancel* | **Không** tự nối, tránh lặp vô hạn. Cron dự phòng sẽ thử lại |
+
+Cron `*/5` giờ chỉ là **lưới an toàn** (khi chuỗi tự nối bị đứt). Các lần cron thừa hiện là *cancelled* trong tab Actions, bình thường. Muốn tab Actions đỡ rối, bạn có thể đổi cron thành `0 * * * *` (mỗi giờ).
+
+Nếu đang chạy mà cần **dừng bot hẳn**: vô hiệu hóa workflow trước (*Actions → Zalo Dog Bot → ⋯ → Disable workflow*), rồi mới *Cancel* run đang chạy (bot sẽ lưu dữ liệu rồi thoát). Nếu chỉ *Cancel* mà không disable, cron dự phòng sẽ khởi động lại bot sau vài phút.
+
+Trong nhóm Zalo, bot **luôn trả lời** khi:
 
 - tin nhắn có **từ khóa gọi bot** (không phân biệt hoa/thường và dấu: `Cún ơi`, `cun oi` đều được), hoặc có **@mention** đúng tài khoản bot, hoặc
 - thành viên **Trả lời (Reply/Quote)** trực tiếp một tin nhắn của bot.
 
-Lệnh **`/reset`** hoặc **`/xoa`** xóa trí nhớ của nhóm đó trên repo private.
+Ngoài ra, nếu bật **tự tương tác** (mục 5c), bot thỉnh thoảng tự chen vào dù không ai gọi tên.
+
+**Các lệnh** (gõ trong nhóm, không cần gọi tên bot):
+
+| Lệnh | Ai dùng được | Tác dụng |
+|---|---|---|
+| `/reset` hoặc `/xoa` | Mọi người | Xóa trí nhớ của nhóm đó trên repo private |
+| `/id` | Mọi người | Bot nhắn lại ID Zalo của người gõ (để điền `ADMIN_USER_IDS`) |
+| `/deepseek` | Mọi người | Xem DeepSeek đang bật hay tắt |
+| `/deepseek on` / `/deepseek off` | Admin | Bật / tắt DeepSeek ngay, lưu qua các phiên |
+| `/auto` | Mọi người | Xem tự tương tác đang bật hay tắt |
+| `/auto on` / `/auto off` | Admin | Bật / tắt tự tương tác ngay, lưu qua các phiên |
 
 Mỗi câu trả lời được gửi sau độ trễ ngẫu nhiên 1.5–3 giây. Bot bỏ qua tin nhắn của chính nó và tin nhắn quá cũ (hơn 3 phút).
 
@@ -175,7 +232,12 @@ Cả hai đều lấy bằng chế độ `LOG_IDS`:
 Cần Node.js ≥ 20.6. Tạo file `.env` (đã được `.gitignore` chặn):
 
 ```env
+DEEPSEEK_API_KEY=sk-...
+DEEPSEEK_ENABLED=true
 OPENROUTER_API_KEY=sk-or-v1-...
+ADMIN_USER_IDS=
+AUTO_CHAT=true
+AUTO_CHAT_CHANCE=0.3
 MEMORY_REPO=username/zalo-dog-memory
 PAT_TOKEN=github_pat_...
 TARGET_GROUP_IDS=
@@ -193,7 +255,8 @@ npm run start:local  # chạy 1 phiên
 ## 9. Dữ liệu được lưu thế nào
 
 - `auth.json`: `cookie`, `imei`, `userAgent`.
-- `chats/{threadId}.json`: tối đa **16 tin gần nhất** của mỗi nhóm, gồm các tin gọi bot và câu trả lời của bot (bot **không** ghi lại các tin nhắn khác trong nhóm). Bot lưu định kỳ mỗi 5 phút và lần cuối khi hết phiên; chỉ ghi khi có thay đổi nên repo private không bị phình commit. Cookie mới (nếu `zca-js` làm mới) cũng được lưu cùng lúc.
+- `chats/{threadId}.json`: tối đa **30 tin gần nhất** của mỗi nhóm: các tin gọi bot, câu trả lời của bot, và (khi `AUTO_CHAT` bật) **cả các tin trò chuyện thường** của nhóm, mỗi tin cắt tối đa 400 ký tự. Khi `AUTO_CHAT=false`, bot **không** ghi lại tin nhắn nào ngoài các tin gọi bot. Bot lưu định kỳ mỗi 5 phút (các nhóm có tương tác với bot) và lần cuối khi hết phiên (gồm cả nhóm chỉ có thêm tin thường); chỉ ghi khi có thay đổi nên repo private không bị phình commit. Cookie mới (nếu `zca-js` làm mới) cũng được lưu cùng lúc.
+- `settings.json`: chỉ các mục bạn đã đổi bằng lệnh chat (`{"deepseek": false, "autoChat": true}`), được tạo khi có người dùng `/deepseek on|off` hoặc `/auto on|off`.
 
 ## 10. Xử lý sự cố
 
@@ -205,7 +268,24 @@ npm run start:local  # chạy 1 phiên
 | `Listener đã đóng (mã 3000)` | Tài khoản đang mở ở nơi khác. Đóng Zalo Web / máy tính đó. |
 | Bot không trả lời | Kiểm tra `TARGET_GROUP_IDS` (để trống nếu chưa chắc), từ khóa gọi bot, và log có các dòng `Model ... lỗi` hay không (model free hay bị giới hạn tần suất; bot thử lần lượt cả chuỗi model rồi mới báo "bị lag" trong nhóm). |
 | Bot hay bỏ lỡ tin nhắn | Xem lưu ý 5 ở đầu file: có khoảng trống ngắn giữa các phiên. Nếu mất kết nối Zalo quá 60 giây mà không tự nối lại được, bot tự thoát để phiên kế tiếp đăng nhập lại. |
-| Workflow tự dừng chạy | GitHub tắt cron sau 60 ngày không hoạt động trên repo public. Bật lại trong tab *Actions*. |
+| Workflow không tự chạy / bot ngừng hẳn | Xem mục *"Bot không tự chạy"* ngay bên dưới. |
+| `Cần ít nhất một API key AI` | Thêm secret `DEEPSEEK_API_KEY` hoặc `OPENROUTER_API_KEY`. |
+| Log có `DeepSeek / ... lỗi (HTTP 402 ...)` | Tài khoản DeepSeek hết tiền: nạp thêm. Bot vẫn trả lời bằng OpenRouter trong lúc đó. |
+| Log có `DeepSeek / ... lỗi (HTTP 401 ...)` | `DEEPSEEK_API_KEY` sai hoặc đã bị thu hồi. |
+| Log có `DeepSeek / ... lỗi (HTTP 400/404 ...)` | Tên model sai hoặc đã đổi. Kiểm tra `DEEPSEEK_MODEL` theo <https://api-docs.deepseek.com>; để trống để dùng `deepseek-flash`. |
+| `/deepseek on` hoặc `/auto off` báo "chưa được cấu hình admin" | Gõ `/id`, điền ID vào `ADMIN_USER_IDS`, chạy lại bot (phiên kế tiếp hoặc *Cancel* run hiện tại). |
+| Bot nói quá nhiều / quá ít khi không gọi tên | Chỉnh `AUTO_CHAT_CHANCE` (xác suất), `AUTO_CHAT_COOLDOWN_SECONDS` (nghỉ giữa các lần), `AUTO_CHAT_MAX_PER_HOUR` (trần), hoặc `/auto off`. |
+
+### Bot không tự chạy (theo lịch / sau khi hết phiên)
+
+Cách bot duy trì chạy là **chuỗi tự nối phiên** (mục 6), không phải cron. Nếu bot ngừng, kiểm tra theo thứ tự:
+
+1. **Run mới nhất ở tab *Actions* kết thúc thế nào?** Màu đỏ (mã 1) nghĩa là lỗi cấu hình hoặc cookie hết hạn: đọc log, sửa, rồi bấm *Run workflow* để khởi động lại. Với lỗi này bot cố ý **không** tự nối. Run đỏ do mã 2 vẫn sẽ tự nối sau 3 phút.
+2. **Workflow có đang bị tắt không?** Tab *Actions* → chọn *Zalo Dog Bot*: nếu có banner kiểu "disabled because there hasn't been activity in this repository for at least 60 days" hoặc nút *Enable workflow*, hãy bấm bật rồi *Run workflow*.
+3. **Repo vừa tạo từ fork / vừa đẩy mã lên lần đầu?** GitHub không chạy workflow `schedule` cho tới khi bạn vào tab *Actions* và bấm nút đồng ý bật workflow. Hãy bấm *Run workflow* một lần để khởi động chuỗi.
+4. **File workflow phải nằm ở nhánh mặc định** (thường là `main`) tại `.github/workflows/dog-bot.yml`. Cron **chỉ** chạy từ nhánh mặc định.
+5. ***Settings → Actions → General***: Actions phải được cho phép chạy; mục *Workflow permissions* nếu đặt "Read repository contents" thì vẫn ổn vì workflow tự xin quyền `actions: write`. Nếu organization chặn quyền này, bước *Tự nối phiên kế tiếp* sẽ in cảnh báo và bot chỉ còn chạy nhờ cron.
+6. **Cron của GitHub không đảm bảo đúng giờ**: dưới tải cao, lượt chạy có thể trễ hoặc bị bỏ qua. Đây là lý do chính cần chuỗi tự nối. Xem log bước *Tự nối phiên kế tiếp* của run gần nhất: dòng `Đã xếp hàng phiên kế tiếp.` nghĩa là chuỗi vẫn khỏe.
 
 ### Lỗi "không tìm thấy auth.json" (GitHub trả 404)
 
