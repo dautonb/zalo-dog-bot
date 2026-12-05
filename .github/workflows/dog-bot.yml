@@ -1,8 +1,10 @@
 name: Zalo Dog Bot
 
 on:
+  # Cron chỉ là DỰ PHÒNG. GitHub hay trễ / bỏ lỡ lịch cron (nhất là khi tải cao), và tự tắt cron của repo public
+  # sau 60 ngày không có commit. Cách chạy chính là TỰ NỐI PHIÊN: hết phiên thì job tự gọi phiên kế tiếp (xem bước cuối).
   schedule:
-    - cron: "*/5 * * * *" # mỗi 5 phút. Mỗi phiên chạy ~5h40m nên cron chỉ để "xếp hàng" phiên kế tiếp (xem concurrency bên dưới)
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       log_ids:
@@ -10,14 +12,16 @@ on:
         type: boolean
         default: false
 
-# Workflow chỉ cần đọc mã nguồn của repo public này.
-# Việc đọc/ghi repo private dùng PAT_TOKEN riêng.
+# contents: đọc mã nguồn của repo public này (việc đọc/ghi repo private dùng PAT_TOKEN riêng).
+# actions: write: để job tự kích hoạt phiên kế tiếp (workflow_dispatch bằng GITHUB_TOKEN là trường hợp
+#                 GitHub cho phép tự gọi lại workflow; các sự kiện khác của GITHUB_TOKEN thì không).
 permissions:
   contents: read
+  actions: write
 
 # Zalo Web chỉ cho phép 1 kết nối cùng lúc -> tuyệt đối không để 2 phiên chạy chồng nhau.
-# Phiên đang chạy không bị hủy; một phiên mới (được cron xếp hàng) sẽ tự chạy ngay khi phiên cũ kết thúc,
-# nên bot gần như online liên tục. Các lần cron thừa sẽ hiện là "cancelled" trong tab Actions — bình thường.
+# Phiên đang chạy không bị hủy; phiên mới (do cron hoặc do bước tự nối) xếp hàng và chạy ngay khi phiên cũ kết thúc.
+# Các lần cron thừa sẽ hiện là "cancelled" trong tab Actions — bình thường.
 concurrency:
   group: zalo-dog-bot
   cancel-in-progress: false
@@ -44,13 +48,57 @@ jobs:
           fi
 
       - name: Chạy bot (20400 giây ≈ 5 giờ 40 phút)
-        run: node index.js
+        id: bot
+        run: |
+          set +e
+          node index.js
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
         env:
+          # --- AI ---
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DEEPSEEK_MODEL: ${{ secrets.DEEPSEEK_MODEL || vars.DEEPSEEK_MODEL }}
+          DEEPSEEK_ENABLED: ${{ secrets.DEEPSEEK_ENABLED || vars.DEEPSEEK_ENABLED }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENROUTER_MODEL: ${{ secrets.OPENROUTER_MODEL || vars.OPENROUTER_MODEL }}
+          # --- Dữ liệu riêng tư ---
           MEMORY_REPO: ${{ secrets.MEMORY_REPO }}
           PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+          # --- Hành vi ---
           TARGET_GROUP_IDS: ${{ secrets.TARGET_GROUP_IDS }}
           BOT_TRIGGER_PREFIX: ${{ secrets.BOT_TRIGGER_PREFIX || vars.BOT_TRIGGER_PREFIX }}
+          ADMIN_USER_IDS: ${{ secrets.ADMIN_USER_IDS || vars.ADMIN_USER_IDS }}
+          AUTO_CHAT: ${{ secrets.AUTO_CHAT || vars.AUTO_CHAT }}
+          AUTO_CHAT_CHANCE: ${{ secrets.AUTO_CHAT_CHANCE || vars.AUTO_CHAT_CHANCE }}
+          AUTO_CHAT_COOLDOWN_SECONDS: ${{ secrets.AUTO_CHAT_COOLDOWN_SECONDS || vars.AUTO_CHAT_COOLDOWN_SECONDS }}
+          AUTO_CHAT_MAX_PER_HOUR: ${{ secrets.AUTO_CHAT_MAX_PER_HOUR || vars.AUTO_CHAT_MAX_PER_HOUR }}
           RUN_DURATION_SECONDS: "20400"
           LOG_IDS: ${{ inputs.log_ids || vars.LOG_IDS || 'false' }}
+
+      # Tự nối phiên kế tiếp để bot online liên tục mà KHÔNG phụ thuộc cron:
+      #   - mã thoát 0 (hết giờ bình thường)      -> nối ngay; phiên mới xếp hàng, chạy khi job này kết thúc.
+      #   - mã thoát 2 (dừng sớm, sự cố tạm thời) -> đợi 3 phút rồi nối (tránh vòng lặp đăng nhập dồn dập).
+      #   - mã thoát 1 (lỗi cấu hình / cookie hỏng) hoặc bị Cancel -> KHÔNG nối. Cron dự phòng sẽ thử lại.
+      - name: Tự nối phiên kế tiếp
+        if: ${{ !cancelled() && (steps.bot.outputs.exit_code == '0' || steps.bot.outputs.exit_code == '2') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXIT_CODE: ${{ steps.bot.outputs.exit_code }}
+        run: |
+          if [ "$EXIT_CODE" = "2" ]; then
+            echo "Bot dừng sớm (mã 2), đợi 3 phút rồi nối phiên."
+            sleep 180
+          fi
+          WORKFLOW_FILE="$(basename "${GITHUB_WORKFLOW_REF%%@*}")"
+          # Nếu GitHub đã tự tắt workflow (không hoạt động 60 ngày) thì bật lại; vô hại nếu đang bật.
+          gh workflow enable "$WORKFLOW_FILE" --repo "$GITHUB_REPOSITORY" || true
+          for attempt in 1 2 3; do
+            if gh workflow run "$WORKFLOW_FILE" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"; then
+              echo "Đã xếp hàng phiên kế tiếp."
+              exit 0
+            fi
+            echo "Gọi phiên kế tiếp thất bại (lần $attempt), thử lại sau 20 giây..."
+            sleep 20
+          done
+          echo "::warning::Không tự nối được phiên kế tiếp; bot sẽ chạy lại nhờ cron dự phòng (nếu cron còn hoạt động)."
