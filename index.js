@@ -89,7 +89,7 @@ const CONFIG = {
   deepseekDefault: parseBool(env.DEEPSEEK_ENABLED, Boolean(deepseekKey)),
   adminIds: new Set(splitList(env.ADMIN_USER_IDS)), // ID Zalo của người được phép dùng lệnh /deepseek, /auto
   autoChatDefault: parseBool(env.AUTO_CHAT, true), // tự tương tác không cần gọi tên
-  autoChance: parseNumber(env.AUTO_CHAT_CHANCE, 0.6, { min: 0, max: 1 }), // xác suất xét chen vào mỗi tin
+  autoChance: parseNumber(env.AUTO_CHAT_CHANCE, 0.69, { min: 0, max: 1 }), // xác suất xét chen vào mỗi tin
   autoCooldownMs: parseNumber(env.AUTO_CHAT_COOLDOWN_SECONDS, 60, { min: 0 }) * 1000, // nghỉ tối thiểu giữa 2 lần xét
   autoMaxPerHour: parseNumber(env.AUTO_CHAT_MAX_PER_HOUR, 10, { min: 0 }), // trần số lần gọi AI tự tương tác / giờ / nhóm
   memoryRepo: (env.MEMORY_REPO ?? "").trim(),
