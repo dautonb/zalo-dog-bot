@@ -1,6 +1,6 @@
 # 🐶 Zalo Dog Bot
 
-Bot AI trong nhóm Zalo đóng vai chú chó **Cún** (thông minh, trung thành, lầy lội, hay vòi đu đủ và xoong cám).
+Bot AI trong nhóm Zalo đóng vai chú chó **Cún** (thông minh, trung thành, lầy lội).
 
 - Giao tiếp trực tiếp với Zalo Web bằng thư viện [`zca-js`](https://www.npmjs.com/package/zca-js) (không cần mở trình duyệt).
 - Trả lời bằng **DeepSeek** (có thể **bật/tắt** bằng biến hoặc lệnh chat, xem mục 5b), và dự phòng bằng các model miễn phí của [OpenRouter](https://openrouter.ai), **thử lần lượt** (xem mục 5): `particle-ai/particle-1:free` → `baidu/ernie-5.5-flash-preview:free` → `nvidia/nemotron-3-ultra-550b-a55b:free` → `nvidia/nemotron-3.5-lightning:free` → `nvidia/nemotron-3.5-super-vl:free`.
