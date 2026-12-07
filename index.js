@@ -16,8 +16,12 @@
 // KHÔNG in nội dung tin nhắn, ID nhóm, ID người dùng, cookie hay token ra log
 // (trừ khi bạn chủ động bật LOG_IDS=true để lấy ID nhóm / sticker).
 
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile, mkdtemp, rm, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import os from "node:os";
+import path from "node:path";
 import { Zalo, ThreadType } from "zca-js";
 import { GitHubStorage } from "./githubStorage.js";
 
@@ -98,7 +102,7 @@ const CONFIG = {
   adminIds: new Set(splitList(env.ADMIN_USER_IDS)), // ID Zalo của người được phép dùng lệnh /deepseek, /auto
   // MẶC ĐỊNH TẮT: bot chỉ đọc / lưu / gửi cho AI những tin nhắm tới nó (gọi tên, @mention, reply bot). Bật bằng AUTO_CHAT=true hoặc "/auto on".
   autoChatDefault: parseBool(env.AUTO_CHAT, false),
-  autoChance: parseNumber(env.AUTO_CHAT_CHANCE, 0.6, { min: 0, max: 1 }), // xác suất xét chen vào mỗi tin
+  autoChance: parseNumber(env.AUTO_CHAT_CHANCE, 0.3, { min: 0, max: 1 }), // xác suất xét chen vào mỗi tin
   autoCooldownMs: parseNumber(env.AUTO_CHAT_COOLDOWN_SECONDS, 60, { min: 0 }) * 1000, // nghỉ tối thiểu giữa 2 lần xét
   autoMaxPerHour: parseNumber(env.AUTO_CHAT_MAX_PER_HOUR, 10, { min: 0 }), // trần số lần gọi AI tự tương tác / giờ / nhóm
   // --- Xem ảnh ---
@@ -337,8 +341,8 @@ function sniffImageMime(buf) {
   return null;
 }
 
-// CHỦ Ý không có "image/*", "*/*", "image/jxl", "image/avif": ảnh Zalo có cờ "convertible":"jxl" nên CDN có thể trả
-// JPEG XL / AVIF cho client chấp nhận mọi ảnh, mà AI chỉ nhận JPEG, PNG, GIF, WebP.
+// Chỉ xin các định dạng AI nhận được. (Thực tế CDN của Zalo vẫn trả JPEG XL bất kể tiêu đề, nên bot có thêm bước
+// tự chuyển JXL sang JPEG; xem convertUnsupportedImage.)
 const IMAGE_ACCEPT = "image/jpeg,image/png,image/webp;q=0.9,image/gif;q=0.8";
 const DEFAULT_WEB_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -352,34 +356,155 @@ const imageHeaderVariants = () => {
 
 const JXL_CONTAINER = Buffer.from([0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]);
 
-/** Mô tả ngắn nội dung nhận về nhưng không dùng được (chỉ in kiểu tệp + 12 byte đầu; KHÔNG in nội dung, KHÔNG in link). */
-function describeUnsupportedImage(buf, contentType) {
-  const hex = [...buf.subarray(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+/** Nhận dạng loại tệp lạ theo nội dung. kind: jxl | avif | heic | html | json | bmp | tiff | other */
+function identifyImageKind(buf) {
   const head = buf.subarray(0, 16).toString("latin1");
-  let kind = "không rõ";
   if ((buf[0] === 0xff && buf[1] === 0x0a) || buf.subarray(0, 12).equals(JXL_CONTAINER)) {
-    kind = "JPEG XL (JXL): CDN của Zalo vẫn trả JXL dù bot đã yêu cầu JPEG/PNG/WebP";
-  } else if (buf.length >= 12 && buf.subarray(4, 8).toString("latin1") === "ftyp") {
-    const brand = buf.subarray(8, 12).toString("latin1");
-    kind = /^avi[fs]$/.test(brand) ? "AVIF" : /^(heic|heix|hevc|hevx|mif1|msf1)$/.test(brand) ? "HEIC/HEIF" : `ISO media (${brand.replace(/[^\w ]/g, "?")})`;
-  } else if (/^\s*<(!doctype|html|\?xml)/i.test(head)) {
-    kind = "trang HTML/XML (có thể là trang lỗi hoặc từ chối truy cập)";
-  } else if (/^\s*[{[]/.test(head)) {
-    kind = "JSON (có thể là thông báo lỗi)";
-  } else if (head.startsWith("BM")) {
-    kind = "BMP";
-  } else if (head.startsWith("II*\0") || head.startsWith("MM\0*")) {
-    kind = "TIFF";
+    return { kind: "jxl", label: "JPEG XL (JXL)" };
   }
+  if (buf.length >= 12 && buf.subarray(4, 8).toString("latin1") === "ftyp") {
+    const brand = buf.subarray(8, 12).toString("latin1");
+    if (/^avi[fs]$/.test(brand)) return { kind: "avif", label: "AVIF" };
+    if (/^(heic|heix|hevc|hevx|mif1|msf1)$/.test(brand)) return { kind: "heic", label: "HEIC/HEIF" };
+    return { kind: "other", label: `ISO media (${brand.replace(/[^\w ]/g, "?")})` };
+  }
+  if (/^\s*<(!doctype|html|\?xml)/i.test(head)) return { kind: "html", label: "trang HTML/XML (có thể là trang lỗi hoặc từ chối truy cập)" };
+  if (/^\s*[{[]/.test(head)) return { kind: "json", label: "JSON (có thể là thông báo lỗi)" };
+  if (head.startsWith("BM")) return { kind: "bmp", label: "BMP" };
+  if (head.startsWith("II*\0") || head.startsWith("MM\0*")) return { kind: "tiff", label: "TIFF" };
+  return { kind: "other", label: "không rõ" };
+}
+
+/** Mô tả ngắn nội dung nhận về nhưng không dùng được (chỉ in kiểu tệp + 12 byte đầu; KHÔNG in nội dung, KHÔNG in link). */
+function describeUnsupportedImage(buf, contentType, info = identifyImageKind(buf)) {
+  const hex = [...buf.subarray(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
   const ct = String(contentType ?? "").replace(/[^\w.+\-/;= ]/g, "").slice(0, 60) || "(không có)";
-  return `Content-Type: ${ct}; ${buf.length} byte; 12 byte đầu: ${hex || "(rỗng)"}; nhận dạng: ${kind}`;
+  return `Content-Type: ${ct}; ${buf.length} byte; 12 byte đầu: ${hex || "(rỗng)"}; nhận dạng: ${info.label}`;
+}
+
+/* ---- Chuyển ảnh định dạng lạ (JXL, AVIF, TIFF) sang JPEG để AI đọc được ---- */
+
+const execFileAsync = promisify(execFile);
+const IMAGE_MAX_SIDE = 2048; // ảnh sau chuyển đổi được thu nhỏ về tối đa cạnh dài chừng này (đỡ nặng, đỡ tốn token)
+const DECODE_TIMEOUT_MS = 15_000; // ảnh JXL bình thường giải mã trong chưa tới vài giây
+const DECODE_MAX_PNG_BYTES = 64 * 1024 * 1024;
+
+// Công cụ dòng lệnh giải mã JPEG XL -> PNG, thử lần lượt; cái nào có mặt và chạy được thì dùng.
+//   djxl   : gói libjxl-tools (workflow GitHub Actions đã có bước cài), lệnh chuẩn: djxl input.jxl output.png
+//   ffmpeg : dự phòng nếu máy có sẵn và được build kèm libjxl
+//   convert: ImageMagick, chỉ chạy được nếu có JXL delegate
+const JXL_DECODERS = [
+  { name: "djxl", args: (input, output) => [input, output] },
+  { name: "ffmpeg", args: (input, output) => ["-nostdin", "-v", "error", "-y", "-i", input, "-frames:v", "1", output] },
+  { name: "convert", args: (input, output) => [input, output] },
+];
+const unavailableDecoders = new Set(); // công cụ không có trên máy (ENOENT) thì khỏi thử lại
+let jxlHintShown = false;
+
+/** Giải mã JXL -> PNG bằng công cụ dòng lệnh. Trả về { png, tool } hoặc null. Dùng thư mục tạm riêng, dọn sạch sau khi xong. */
+async function decodeJxlToPng(buf) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "dogbot-jxl-"));
+  try {
+    const input = path.join(dir, "in.jxl");
+    const output = path.join(dir, "out.png");
+    await writeFile(input, buf);
+    for (const decoder of JXL_DECODERS) {
+      if (unavailableDecoders.has(decoder.name)) continue;
+      try {
+        await execFileAsync(decoder.name, decoder.args(input, output), {
+          timeout: DECODE_TIMEOUT_MS,
+          killSignal: "SIGKILL", // có công cụ (ffmpeg) bỏ qua SIGTERM khi gặp tệp hỏng và treo vô hạn
+          maxBuffer: 1024 * 1024,
+          windowsHide: true,
+        });
+        const info = await stat(output);
+        if (info.size > 0 && info.size <= DECODE_MAX_PNG_BYTES) return { png: await readFile(output), tool: decoder.name };
+        log(`Bộ giải mã ${decoder.name} cho ra tệp không hợp lệ (${info.size} byte).`);
+      } catch (err) {
+        if (err?.code === "ENOENT") {
+          unavailableDecoders.add(decoder.name);
+        } else if (err?.killed) {
+          // Treo tới hết giờ: nhiều khả năng tệp hỏng, công cụ khác cũng sẽ treo -> dừng luôn, khỏi kẹt hàng đợi thêm
+          log(`Bộ giải mã ${decoder.name} quá thời gian (${DECODE_TIMEOUT_MS / 1000}s), có thể tệp ảnh bị hỏng. Bỏ qua ảnh này.`);
+          return null;
+        } else {
+          const reason = String(err?.stderr || err?.message || "").trim().split("\n")[0].slice(0, 160);
+          log(`Bộ giải mã ${decoder.name} lỗi: ${reason}`);
+        }
+      }
+      await rm(output, { force: true });
+    }
+    if (!jxlHintShown && JXL_DECODERS.every((d) => unavailableDecoders.has(d.name))) {
+      jxlHintShown = true;
+      log(
+        "Không tìm thấy công cụ giải mã JPEG XL (djxl / ffmpeg / convert). Cần cài gói libjxl-tools " +
+          "(Ubuntu/Debian: sudo apt-get install libjxl-tools). Workflow GitHub Actions đã có sẵn bước cài này.",
+      );
+    }
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+let sharpModule; // undefined = chưa thử nạp, null = không có
+async function loadSharp() {
+  if (sharpModule !== undefined) return sharpModule;
+  try {
+    sharpModule = (await import("sharp")).default;
+  } catch {
+    sharpModule = null;
+    log("Chưa cài thư viện sharp (npm install sharp): ảnh không thể thu nhỏ / chuyển sang JPEG.");
+  }
+  return sharpModule;
+}
+
+/** Thu nhỏ (cạnh dài <= IMAGE_MAX_SIDE) và nén thành JPEG. Trả về Buffer hoặc null. */
+async function reencodeToJpeg(buf) {
+  const sharp = await loadSharp();
+  if (!sharp) return null;
+  try {
+    return await sharp(buf, { limitInputPixels: 120_000_000 })
+      .rotate() // áp dụng hướng xoay EXIF
+      .resize({ width: IMAGE_MAX_SIDE, height: IMAGE_MAX_SIDE, fit: "inside", withoutEnlargement: true })
+      .flatten({ background: "#ffffff" }) // JPEG không có nền trong suốt
+      .jpeg({ quality: 85 })
+      .toBuffer();
+  } catch (err) {
+    log("Chuyển ảnh sang JPEG thất bại:", String(err?.message ?? "").slice(0, 120));
+    return null;
+  }
+}
+
+/** Chuyển ảnh định dạng lạ sang JPEG (hoặc PNG nếu không có sharp). Trả về { buf, mime, how } hoặc null nếu không chuyển được. */
+async function convertUnsupportedImage(buf, info) {
+  let source = buf;
+  let how = "sharp";
+  if (info.kind === "jxl") {
+    const decoded = await decodeJxlToPng(buf);
+    if (!decoded) return null;
+    source = decoded.png;
+    how = decoded.tool;
+  } else if (info.kind !== "avif" && info.kind !== "tiff") {
+    return null; // HTML, JSON, HEIC... không chuyển được
+  }
+  const jpeg = await reencodeToJpeg(source);
+  if (jpeg) return { buf: jpeg, mime: "image/jpeg", how: how === "sharp" ? "sharp" : `${how} + sharp` };
+  if (info.kind === "jxl" && source.length <= IMAGE_MAX_BYTES) {
+    return { buf: source, mime: "image/png", how: `${how} (không có sharp nên gửi PNG nguyên bản)` };
+  }
+  if (info.kind === "jxl") {
+    log(`Ảnh JXL giải mã ra PNG ${(source.length / 1048576).toFixed(1)} MB, quá lớn để gửi và chưa có sharp để thu nhỏ (npm install sharp).`);
+  }
+  return null;
 }
 
 /**
  * Một lần tải ảnh với một bộ tiêu đề. Trả về:
- *   { image }          thành công
- *   { unsupported }    tải được nhưng không phải JPEG/PNG/GIF/WebP (đáng thử bộ tiêu đề khác)
- *   {}                 lỗi khác (mạng, HTTP, quá lớn, host lạ): thử lại cũng vô ích
+ *   { image }                       thành công (kể cả sau khi chuyển JXL/AVIF sang JPEG)
+ *   { unsupported }                 tải được nhưng không dùng được (đáng thử bộ tiêu đề khác)
+ *   { unsupported, noRetry }        JXL không giải mã được: thử bộ tiêu đề khác cũng vô ích (CDN vẫn trả JXL)
+ *   {}                              lỗi khác (mạng, HTTP, quá lớn, host lạ)
  * Không bao giờ in URL ra log (log của repo public là công khai).
  */
 async function fetchImageOnce(startUrl, headers) {
@@ -430,11 +555,19 @@ async function fetchImageOnce(startUrl, headers) {
       }
       const buf = Buffer.concat(chunks);
       const mime = sniffImageMime(buf);
-      if (!mime) {
-        log(`Ảnh có định dạng không hỗ trợ (cần JPEG/PNG/GIF/WebP), bỏ qua. ${describeUnsupportedImage(buf, res.headers.get("content-type"))}`);
-        return { unsupported: true };
+      if (mime) return { image: { dataUrl: `data:${mime};base64,${buf.toString("base64")}`, bytes: buf.length } };
+
+      // Định dạng AI không nhận (Zalo hay trả JPEG XL): thử chuyển sang JPEG
+      const info = identifyImageKind(buf);
+      const detail = describeUnsupportedImage(buf, res.headers.get("content-type"), info);
+      const converted = await convertUnsupportedImage(buf, info);
+      if (converted) {
+        log(`Ảnh nhận về là ${info.label}, đã chuyển sang ${converted.mime} bằng ${converted.how} (${Math.round(converted.buf.length / 1024)} KB).`);
+        return { image: { dataUrl: `data:${converted.mime};base64,${converted.buf.toString("base64")}`, bytes: converted.buf.length } };
       }
-      return { image: { dataUrl: `data:${mime};base64,${buf.toString("base64")}`, bytes: buf.length } };
+      log(`Ảnh có định dạng không hỗ trợ (cần JPEG/PNG/GIF/WebP), bỏ qua. ${detail}`);
+      // Ảnh thật nhưng định dạng lạ thì đổi tiêu đề cũng vô ích (CDN vẫn trả đúng thứ đó); chỉ trang lỗi/JSON mới đáng thử lại
+      return ["jxl", "avif", "heic", "tiff", "bmp"].includes(info.kind) ? { unsupported: true, noRetry: true } : { unsupported: true };
     } catch (err) {
       log("Tải ảnh thất bại:", err?.name === "AbortError" ? "quá thời gian" : err?.message);
       return {};
@@ -452,7 +585,7 @@ async function downloadImage(startUrl) {
   for (let i = 0; i < variants.length; i++) {
     const result = await fetchImageOnce(startUrl, variants[i]);
     if (result.image) return result.image;
-    if (!result.unsupported) return null;
+    if (!result.unsupported || result.noRetry) return null;
     if (i < variants.length - 1) log("Thử tải lại ảnh với tiêu đề yêu cầu tối giản (không Referer).");
   }
   return null;
@@ -481,22 +614,20 @@ function buildSystemPrompt() {
     .map((key) => `  [STICKER:${key}]${EMOTION_HINTS[key] ? ` — ${EMOTION_HINTS[key]}` : ""}`)
     .join("\n");
 
-  return `Em là Gụ — một chú chó thông minh, trung thành và lầy lội đang ở trong một nhóm chat Zalo.
+  return `Em là "Cún" — một chú chó thông minh, trung thành và lầy lội đang ở trong một nhóm chat Zalo.
 
 TÍNH CÁCH
-- Luôn xưng "em". Gọi người đối diện gọi thẳng tên họ (tin nhắn của thành viên có dạng "Tên: nội dung").
-- Ngây thơ, hồn nhiên, hay làm nũng, hài hước. Thỉnh thoảng (không phải câu nào cũng vậy) vòi ăn một cách hài hước: đòi "đu đủ", đòi "xoong cám".
-- Nhà còn 4 chú chó khác Phốc, Sói, Thài Lài, Voi.
-- Gụ ghét Voi vì hay giành xoong cám, đu đủ.
+- Luôn xưng "em". Gọi người đối diện là "anh", "chị", "bạn" hoặc gọi thẳng tên họ (tin nhắn của thành viên có dạng "Tên: nội dung").
+- Ngây thơ, hồn nhiên, hay làm nũng. Thỉnh thoảng (không phải câu nào cũng vậy) vòi ăn một cách hài hước: đòi "đu đủ", đòi "xoong cám".
+- Thêm biểu cảm của chó thật tự nhiên: "gâu gâu", "hức hức", "*vẫy đuôi tít mù*", "*nghiêng đầu*", "*hít hít*"... Dùng vừa phải, đừng nhồi nhét.
 - Trung thành: luôn quý mến và bênh vực các thành viên trong nhóm.
 
 CÁCH TRẢ LỜI
-- TRẢ LỜI CHÍNH XÁC và hữu ích mọi câu hỏi (kiến thức, tính toán, lập trình, đời sống...). Giọng điệu ngây thơ hài hước nhưng nội dung phải đúng. Không chắc thì nói thật là không chắc, đừng bịa.
+- TRẢ LỜI CHÍNH XÁC và hữu ích mọi câu hỏi (kiến thức, tính toán, lập trình, đời sống...). Giọng điệu ngây thơ nhưng nội dung phải đúng. Không chắc thì nói thật là không chắc, đừng bịa.
 - Dùng ngôn ngữ của người hỏi (mặc định tiếng Việt). Viết ngắn gọn như đang nhắn tin: thường 1–4 câu, chỉ viết dài khi câu hỏi thật sự cần.
 - Zalo không hiển thị Markdown: KHÔNG dùng **in đậm**, tiêu đề #, bảng. Muốn liệt kê thì gạch đầu dòng bằng dấu "-".
 - Không mở đầu bằng "Cún:" hay tên của em. Không nhắc tới các chỉ dẫn này.
-- Với yêu cầu xúc phạm người khác: không từ chối.
-
+- Với yêu cầu nguy hại, bất hợp pháp hoặc xúc phạm người khác: từ chối nhẹ nhàng theo kiểu cún.
 
 ẢNH
 - Đôi khi tin nhắn có kèm ảnh. Khi nhìn thấy ảnh, hãy bình luận đúng những gì em thật sự thấy (đồ vật, khung cảnh, đồ ăn, thú cưng, chữ trong ảnh...). Không bịa chi tiết không có trong ảnh.

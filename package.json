@@ -15,5 +15,8 @@
   },
   "dependencies": {
     "zca-js": "latest"
+  },
+  "optionalDependencies": {
+    "sharp": "^0.35.4"
   }
 }
