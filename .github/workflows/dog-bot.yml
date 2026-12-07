@@ -47,6 +47,15 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
+      # Ảnh Zalo gửi về thường là JPEG XL (JXL), AI không đọc được JXL nên bot giải mã bằng `djxl` (gói libjxl-tools, ~200 KB)
+      # rồi dùng sharp thu nhỏ + nén thành JPEG. Bước này lỗi cũng không làm hỏng bot: chỉ là ảnh JXL sẽ không xem được.
+      - name: Cài bộ giải mã JPEG XL
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libjxl-tools
+          command -v djxl
+
       - name: Chạy bot (20400 giây ≈ 5 giờ 40 phút)
         id: bot
         run: |
