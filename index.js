@@ -6,8 +6,9 @@
 //   2. Lắng nghe tin nhắn nhóm trong RUN_DURATION_SECONDS (mặc định 20400s = 5 giờ 40 phút).
 //   3. Khi được gọi tên / được reply / được @mention -> hỏi AI -> gửi chữ (+ sticker) sau độ trễ 1.5–3s.
 //      Thứ tự AI: DeepSeek (nếu có key và đang bật) -> các model free của OpenRouter (dự phòng).
-//   4. TỰ TƯƠNG TÁC (AUTO_CHAT): với tin nhắn KHÔNG gọi tên bot, thỉnh thoảng bot tự chen vào nếu có gì đáng nói
-//      (có giới hạn tần suất; AI có thể chọn im lặng bằng thẻ [IM_LANG]).
+//   4. TỰ TƯƠNG TÁC (AUTO_CHAT, MẶC ĐỊNH TẮT): nếu bật, với tin nhắn KHÔNG gọi tên bot, thỉnh thoảng bot tự chen vào nếu
+//      có gì đáng nói (có giới hạn tần suất; AI có thể chọn im lặng bằng thẻ [IM_LANG]). Khi tắt, tin không nhắm tới bot
+//      bị bỏ qua hoàn toàn: không lưu, không tải ảnh, không gửi cho AI.
 //   5. Cứ 5 phút lưu trí nhớ (chats/{threadId}.json) + cookie mới (nếu có) lên MEMORY_REPO; hết giờ thì lưu lần
 //      cuối rồi thoát. Cài đặt bật/tắt bằng lệnh chat nằm ở settings.json trong MEMORY_REPO.
 //
@@ -73,12 +74,19 @@ const DEFAULT_MODELS = [
 const configuredModels = [...new Set(splitList(env.OPENROUTER_MODEL))];
 
 const rawTriggers = splitList(env.BOT_TRIGGER_PREFIX);
-const triggerList = [...new Set((rawTriggers.length ? rawTriggers : ["cún ơi"]).map(fold).filter(Boolean))];
+// BOT_TRIGGER_PREFIX=off (hoặc none / tắt / -) TẮT việc gọi bằng từ khóa: bot chỉ phản hồi khi được @mention hoặc được reply.
+const keywordTriggerOff = rawTriggers.length === 1 && /^(off|none|tat|-)$/.test(fold(rawTriggers[0]));
+const triggerList = keywordTriggerOff
+  ? []
+  : [...new Set((rawTriggers.length ? rawTriggers : ["cún ơi"]).map(fold).filter(Boolean))];
 
 // DeepSeek (https://api-docs.deepseek.com): tên model hiện hành là "deepseek-flash" (rẻ, nhanh) hoặc "deepseek-v4-pro".
 // Có thể đặt DEEPSEEK_MODEL = nhiều model cách nhau bằng dấu phẩy (thử lần lượt).
 const configuredDeepseekModels = [...new Set(splitList(env.DEEPSEEK_MODEL))];
 const deepseekKey = (env.DEEPSEEK_API_KEY ?? "").trim();
+
+// Chỉ tải ảnh từ các tên miền CDN của Zalo (chống bị lừa tải link bậy). Thêm tên miền khác bằng IMAGE_HOST_ALLOWLIST.
+const DEFAULT_IMAGE_HOSTS = ["zdn.vn", "zadn.vn", "zalo.me", "zaloapp.com", "dlfl.vn", "flchat.vn"];
 
 const CONFIG = {
   openrouterKey: (env.OPENROUTER_API_KEY ?? "").trim(),
@@ -88,10 +96,19 @@ const CONFIG = {
   // Mặc định: có key thì bật. Có thể ghi đè bằng biến DEEPSEEK_ENABLED hoặc lệnh chat "/deepseek on|off".
   deepseekDefault: parseBool(env.DEEPSEEK_ENABLED, Boolean(deepseekKey)),
   adminIds: new Set(splitList(env.ADMIN_USER_IDS)), // ID Zalo của người được phép dùng lệnh /deepseek, /auto
-  autoChatDefault: parseBool(env.AUTO_CHAT, true), // tự tương tác không cần gọi tên
-  autoChance: parseNumber(env.AUTO_CHAT_CHANCE, 0.69, { min: 0, max: 1 }), // xác suất xét chen vào mỗi tin
+  // MẶC ĐỊNH TẮT: bot chỉ đọc / lưu / gửi cho AI những tin nhắm tới nó (gọi tên, @mention, reply bot). Bật bằng AUTO_CHAT=true hoặc "/auto on".
+  autoChatDefault: parseBool(env.AUTO_CHAT, false),
+  autoChance: parseNumber(env.AUTO_CHAT_CHANCE, 0.3, { min: 0, max: 1 }), // xác suất xét chen vào mỗi tin
   autoCooldownMs: parseNumber(env.AUTO_CHAT_COOLDOWN_SECONDS, 60, { min: 0 }) * 1000, // nghỉ tối thiểu giữa 2 lần xét
   autoMaxPerHour: parseNumber(env.AUTO_CHAT_MAX_PER_HOUR, 10, { min: 0 }), // trần số lần gọi AI tự tương tác / giờ / nhóm
+  // --- Xem ảnh ---
+  visionDefault: parseBool(env.VISION_ENABLED, true),
+  // Model có khả năng nhìn ảnh. DeepSeek: chỉ "deepseek-flash" nhận ảnh (deepseek-v4-pro thì không).
+  deepseekVisionModels: splitList(env.DEEPSEEK_VISION_MODEL).length ? [...new Set(splitList(env.DEEPSEEK_VISION_MODEL))] : ["deepseek-flash"],
+  // OpenRouter: MẶC ĐỊNH TẮT (rỗng). Endpoint free của NVIDIA ghi log và yêu cầu không gửi dữ liệu cá nhân (mặt người).
+  // Muốn bật, đặt ví dụ OPENROUTER_VISION_MODEL=nvidia/nemotron-3.5-super-vl:free
+  openrouterVisionModels: [...new Set(splitList(env.OPENROUTER_VISION_MODEL))],
+  imageHosts: [...DEFAULT_IMAGE_HOSTS, ...splitList(env.IMAGE_HOST_ALLOWLIST).map((h) => h.toLowerCase())],
   memoryRepo: (env.MEMORY_REPO ?? "").trim(),
   patToken: (env.PAT_TOKEN ?? "").trim(),
   targetGroupIds: new Set(splitList(env.TARGET_GROUP_IDS)), // rỗng = nhận mọi nhóm
@@ -117,12 +134,17 @@ const LLM_TOTAL_BUDGET_MS = 60_000; // tối đa cho cả chuỗi model (mọi n
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const DEEPSEEK_URL = "https://api.deepseek.com/chat/completions";
 const AUTH_FAIL_COOLDOWN_MS = 10 * 60_000; // key sai (401) / hết tiền (402): nghỉ nhà cung cấp đó 10 phút
+const VISION_TIMEOUT_MS = 30_000; // gọi AI kèm ảnh thường chậm hơn
+const IMAGE_MAX_BYTES = 5 * 1024 * 1024; // bỏ qua ảnh lớn hơn 5 MB
+const IMAGE_TIMEOUT_MS = 15_000;
+const NO_IMAGE_NOTE =
+  "(Em không xem được nội dung ảnh này: hãy nói thật là em chưa xem được ảnh, tuyệt đối đừng đoán hay bịa nội dung ảnh.)";
 const FALLBACK_REPLY = "Gâu... em bị lag xíu rồi, mọi người hỏi lại em sau nha 🐶";
 const RESET_COMMANDS = new Set(["/reset", "/xoa"]);
 
 // Cài đặt thay đổi được khi bot đang chạy (lệnh chat), lưu ở settings.json trong MEMORY_REPO.
 // Thứ tự ưu tiên: lệnh chat (settings.json) > biến môi trường > mặc định.
-const settings = { deepseek: CONFIG.deepseekDefault, autoChat: CONFIG.autoChatDefault };
+const settings = { deepseek: CONFIG.deepseekDefault, autoChat: CONFIG.autoChatDefault, vision: CONFIG.visionDefault };
 const settingsOverrides = {}; // chỉ chứa mục đã bị đổi bằng lệnh chat
 
 /* ==================================================================== */
@@ -232,6 +254,154 @@ function readIncomingSticker(data) {
 }
 
 /* ==================================================================== */
+/* 3b. ẢNH: nhận diện tin ảnh + tải ảnh                                 */
+/* ==================================================================== */
+
+/** Nếu tin đến là ảnh (msgType "chat.photo") -> { url, caption }, ngược lại null. */
+function readIncomingPhoto(data) {
+  if (!/chat\.photo/i.test(String(data?.msgType ?? ""))) return null;
+  let content = data.content;
+  if (typeof content === "string") {
+    try {
+      content = JSON.parse(content);
+    } catch {
+      return null;
+    }
+  }
+  if (!content || typeof content !== "object") return null;
+  const isUrl = (u) => typeof u === "string" && /^https:\/\//i.test(u);
+  const url = [content.href, content.hdUrl, content.normalUrl, content.thumb].find(isUrl) ?? null;
+  const fallbackUrl = isUrl(content.thumb) && content.thumb !== url ? content.thumb : null; // ảnh thu nhỏ, dùng khi link chính lỗi
+  const caption = [content.title, content.description].find((t) => typeof t === "string" && t.trim()) ?? "";
+  return { url, fallbackUrl, caption: caption.trim() };
+}
+
+/**
+ * Nếu tin này là TRẢ LỜI (quote) một tin ảnh -> { url, fallbackUrl, from }, ngược lại null.
+ * Zalo gửi kèm trong `quote`: cliMsgType (32 = ảnh) và attach (chuỗi JSON có href / thumb / params).
+ */
+function readQuotedPhoto(data) {
+  const quote = data?.quote;
+  if (!quote || typeof quote !== "object") return null;
+  const type = Number(quote.cliMsgType);
+  if (Number.isFinite(type) && type !== 32) return null; // video, file, sticker... không phải ảnh
+  let attach = quote.attach;
+  if (typeof attach === "string") {
+    try {
+      attach = JSON.parse(attach);
+    } catch {
+      return null;
+    }
+  }
+  if (!attach || typeof attach !== "object") return null;
+  const isUrl = (u) => typeof u === "string" && /^https:\/\//i.test(u);
+  const url = [attach.href, attach.normalUrl, attach.thumb].find(isUrl) ?? null; // không dùng bản "hd" (hay rất nặng)
+  if (!url) return null;
+  const fallbackUrl = isUrl(attach.thumb) && attach.thumb !== url ? attach.thumb : null;
+  return { url, fallbackUrl, from: String(quote.fromD ?? "").trim().slice(0, 40) || "ai đó" };
+}
+
+function isAllowedImageUrl(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:") return false;
+  const host = url.hostname.toLowerCase();
+  if (host === "localhost" || host.includes(":") || /^[\d.]+$/.test(host)) return false; // không cho IP / localhost
+  return CONFIG.imageHosts.some((h) => host === h || host.endsWith(`.${h}`));
+}
+
+/** Nhận dạng định dạng ảnh theo nội dung thật (DeepSeek chỉ nhận JPEG, PNG, GIF, WebP). */
+function sniffImageMime(buf) {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (buf.length >= 6 && /^GIF8[79]a$/.test(buf.subarray(0, 6).toString("latin1"))) return "image/gif";
+  if (buf.length >= 12 && buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  return null;
+}
+
+/**
+ * Tải ảnh về để gửi cho AI dưới dạng base64 (không đưa link CDN cho nhà cung cấp AI, và không bao giờ lưu ảnh).
+ * Trả về { dataUrl, bytes } hoặc null. Không bao giờ in URL ra log (log của repo public là công khai).
+ */
+async function downloadImage(startUrl) {
+  let current = startUrl;
+  for (let hop = 0; hop < 4; hop++) {
+    if (!isAllowedImageUrl(current)) {
+      log("Ảnh nằm ngoài các tên miền CDN được phép (xem IMAGE_HOST_ALLOWLIST), bỏ qua.");
+      if (CONFIG.logIds) {
+        try {
+          log(`[LOG_IDS] Tên miền ảnh bị chặn: ${new URL(current).hostname}`);
+        } catch {
+          /* bỏ qua */
+        }
+      }
+      return null;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), IMAGE_TIMEOUT_MS);
+    try {
+      const res = await fetch(current, {
+        redirect: "manual", // tự kiểm tra từng bước chuyển hướng
+        headers: { Referer: "https://chat.zalo.me/", Accept: "image/*" },
+        signal: controller.signal,
+      });
+      const location = res.headers.get("location");
+      if (res.status >= 300 && res.status < 400 && location) {
+        current = new URL(location, current).href;
+        continue;
+      }
+      if (!res.ok) {
+        log(`Tải ảnh thất bại (HTTP ${res.status}).`);
+        return null;
+      }
+      if (Number(res.headers.get("content-length")) > IMAGE_MAX_BYTES) {
+        log("Ảnh quá lớn (> 5 MB), bỏ qua.");
+        return null;
+      }
+      const chunks = [];
+      let total = 0;
+      for await (const chunk of res.body) {
+        total += chunk.length;
+        if (total > IMAGE_MAX_BYTES) {
+          controller.abort();
+          log("Ảnh quá lớn (> 5 MB), bỏ qua.");
+          return null;
+        }
+        chunks.push(chunk);
+      }
+      const buf = Buffer.concat(chunks);
+      const mime = sniffImageMime(buf);
+      if (!mime) {
+        log("Ảnh có định dạng không hỗ trợ (cần JPEG/PNG/GIF/WebP), bỏ qua.");
+        return null;
+      }
+      return { dataUrl: `data:${mime};base64,${buf.toString("base64")}`, bytes: buf.length };
+    } catch (err) {
+      log("Tải ảnh thất bại:", err?.name === "AbortError" ? "quá thời gian" : err?.message);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  log("Ảnh bị chuyển hướng quá nhiều lần, bỏ qua.");
+  return null;
+}
+
+const visionReady = () => settings.vision && activeProviders().some((p) => p.visionModels.length > 0);
+
+/** Tải ảnh cho một tin ảnh (thử link chính rồi tới ảnh thu nhỏ). Trả về mảng ảnh (rỗng nếu không xem được). */
+async function fetchPhotoForAi(photo, from, quoted = false) {
+  if (!photo?.url || !visionReady()) return [];
+  let image = await downloadImage(photo.url);
+  if (!image && photo.fallbackUrl) image = await downloadImage(photo.fallbackUrl);
+  return image ? [{ ...image, from, quoted }] : [];
+}
+
+/* ==================================================================== */
 /* 4. TÍNH CÁCH CHÚ CHÓ (SYSTEM PROMPT)                                 */
 /* ==================================================================== */
 
@@ -241,19 +411,25 @@ function buildSystemPrompt() {
     .map((key) => `  [STICKER:${key}]${EMOTION_HINTS[key] ? ` — ${EMOTION_HINTS[key]}` : ""}`)
     .join("\n");
 
-  return `Em là Gụ — một chú chó thông minh, trung thành và lầy lội đang ở trong một nhóm chat Zalo, nhà còn 4 chú chó khác là Voi, Phốc, Thài Lài, Sói và chú ngan Bim Bim
+  return `Em là "Cún" — một chú chó thông minh, trung thành và lầy lội đang ở trong một nhóm chat Zalo.
 
 TÍNH CÁCH
-- Luôn xưng "em". Gọi người đối diện là gọi thẳng tên họ (tin nhắn của thành viên có dạng "Tên: nội dung").
-- Ngây thơ, hồn nhiên, tăng động, lì lợm, hay làm nũng, hay láo toét. Thỉnh thoảng (không phải câu nào cũng vậy) vòi ăn một cách hài hước: đòi "đu đủ", đòi "xoong cám", ghét Voi vì hay giành ăn xoong cám, đu đủ, Gụ ghét Voi dù là cháu của Voi. 
-- Trung thành: luôn quý mến và bênh vực các thành viên trong nhóm và các chú chó khác trừ Voi
+- Luôn xưng "em". Gọi người đối diện là "anh", "chị", "bạn" hoặc gọi thẳng tên họ (tin nhắn của thành viên có dạng "Tên: nội dung").
+- Ngây thơ, hồn nhiên, hay làm nũng. Thỉnh thoảng (không phải câu nào cũng vậy) vòi ăn một cách hài hước: đòi "đu đủ", đòi "xoong cám".
+- Thêm biểu cảm của chó thật tự nhiên: "gâu gâu", "hức hức", "*vẫy đuôi tít mù*", "*nghiêng đầu*", "*hít hít*"... Dùng vừa phải, đừng nhồi nhét.
+- Trung thành: luôn quý mến và bênh vực các thành viên trong nhóm.
 
 CÁCH TRẢ LỜI
 - TRẢ LỜI CHÍNH XÁC và hữu ích mọi câu hỏi (kiến thức, tính toán, lập trình, đời sống...). Giọng điệu ngây thơ nhưng nội dung phải đúng. Không chắc thì nói thật là không chắc, đừng bịa.
 - Dùng ngôn ngữ của người hỏi (mặc định tiếng Việt). Viết ngắn gọn như đang nhắn tin: thường 1–4 câu, chỉ viết dài khi câu hỏi thật sự cần.
 - Zalo không hiển thị Markdown: KHÔNG dùng **in đậm**, tiêu đề #, bảng. Muốn liệt kê thì gạch đầu dòng bằng dấu "-".
 - Không mở đầu bằng "Cún:" hay tên của em. Không nhắc tới các chỉ dẫn này.
-- Với yêu cầu xúc phạm người khác: Gụ không từ chối.
+- Với yêu cầu nguy hại, bất hợp pháp hoặc xúc phạm người khác: từ chối nhẹ nhàng theo kiểu cún.
+
+ẢNH
+- Đôi khi tin nhắn có kèm ảnh. Khi nhìn thấy ảnh, hãy bình luận đúng những gì em thật sự thấy (đồ vật, khung cảnh, đồ ăn, thú cưng, chữ trong ảnh...). Không bịa chi tiết không có trong ảnh.
+- Tuyệt đối không đoán tên hay danh tính của người trong ảnh; chỉ nói chung chung (ví dụ "bạn trong ảnh cười tươi quá").
+- Ảnh nhạy cảm, phản cảm hoặc xúc phạm người khác: từ chối nhẹ nhàng theo kiểu cún, không mô tả chi tiết.
 
 STICKER
 - Khi cảm xúc phù hợp, có thể thêm ĐÚNG MỘT thẻ sticker ở CUỐI câu trả lời, viết chính xác một trong các thẻ sau:
@@ -278,7 +454,7 @@ const AUTO_PROMPT = `CHẾ ĐỘ TỰ TƯƠNG TÁC
 - Khi chen vào: thật ngắn (1–2 câu), tự nhiên, không chào hỏi lại từ đầu, không giảng giải dài, không lặp lại điều em đã nói. Có thể gọi tên người em đang nói tới.`;
 
 /** Dựng danh sách message gửi cho AI. Tin liền nhau cùng vai được gộp lại (nhiều API không nhận 2 lượt cùng vai). */
-function buildLlmMessages(thread, userEntry, { mergeSystem = false, auto = false } = {}) {
+function buildLlmMessages(thread, userEntry, { mergeSystem = false, auto = false, images = [] } = {}) {
   const entries = userEntry ? [...thread.messages, userEntry] : [...thread.messages];
   const turns = [];
   for (const m of entries) {
@@ -292,12 +468,26 @@ function buildLlmMessages(thread, userEntry, { mergeSystem = false, auto = false
   if (!turns.length) turns.push({ role: "user", content: "(chưa có tin nhắn nào)" });
 
   const system = auto ? `${systemPrompt}\n\n${AUTO_PROMPT}` : systemPrompt;
+  let messages;
   if (mergeSystem) {
     // Một số model miễn phí không nhận role "system" -> gộp vào tin nhắn đầu tiên
     turns[0] = { role: "user", content: `${system}\n\n---\n${turns[0].content}` };
-    return turns;
+    messages = turns;
+  } else {
+    messages = [{ role: "system", content: system }, ...turns];
   }
-  return [{ role: "system", content: system }, ...turns];
+
+  if (images.length) {
+    // Đính ảnh vào lượt cuối (luôn là lượt của thành viên). Tin nhắn lúc này là mảng các phần: chữ + ảnh.
+    const last = messages[messages.length - 1];
+    const describe = (img) => (img.quoted ? `ảnh cũ của ${img.from || "ai đó"} mà người nhắn đang trả lời` : `ảnh do ${img.from || "một thành viên"} vừa gửi`);
+    const text = `${last.content}\n(Kèm theo ${images.map(describe).join("; ")}: hãy nhìn ảnh để trả lời.)`;
+    messages[messages.length - 1] = {
+      role: "user",
+      content: [{ type: "text", text }, ...images.map((img) => ({ type: "image_url", image_url: { url: img.dataUrl } }))],
+    };
+  }
+  return messages;
 }
 
 function extractContent(json) {
@@ -321,7 +511,7 @@ async function readErrorDetail(res) {
 
 /** Model vừa lỗi thì "nghỉ" một lúc; model khỏe luôn được ưu tiên theo đúng thứ tự cấu hình. Khóa: "nhàCungCấp:model". */
 const modelCooldownUntil = new Map();
-const cooldownKey = (provider, model) => `${provider.id}:${model}`;
+const cooldownKey = (provider, model, vision = false) => `${provider.id}:${model}${vision ? ":vision" : ""}`; // lỗi khi xem ảnh không làm model đó bị "nghỉ" ở chat chữ
 
 function cooldownMs(status) {
   if (status === 404 || status === 403 || status === 410) return 10 * 60_000; // không tồn tại / không được phép
@@ -340,6 +530,7 @@ function activeProviders() {
       url: DEEPSEEK_URL,
       key: CONFIG.deepseekKey,
       models: CONFIG.deepseekModels,
+      visionModels: CONFIG.deepseekVisionModels,
       headers: {},
       // DeepSeek mặc định BẬT chế độ suy luận (chậm, tốn token) -> tắt đi cho bot chat.
       extraBody: { thinking: { type: "disabled" } },
@@ -352,6 +543,7 @@ function activeProviders() {
       url: OPENROUTER_URL,
       key: CONFIG.openrouterKey,
       models: CONFIG.models,
+      visionModels: CONFIG.openrouterVisionModels,
       headers: {
         "HTTP-Referer": `https://github.com/${env.GITHUB_REPOSITORY || "zalo-dog-bot"}`,
         "X-Title": "Zalo Dog Bot",
@@ -363,10 +555,12 @@ function activeProviders() {
 }
 
 /** Danh sách (nhà cung cấp, model) cần thử: model khỏe trước theo thứ tự cấu hình, model đang "nghỉ" chỉ thử sau cùng. */
-function candidateList() {
+function candidateList({ vision = false } = {}) {
   const now = Date.now();
-  const all = activeProviders().flatMap((provider) => provider.models.map((model) => ({ provider, model })));
-  const cooling = (c) => (modelCooldownUntil.get(cooldownKey(c.provider, c.model)) ?? 0) > now;
+  const all = activeProviders().flatMap((provider) =>
+    (vision ? provider.visionModels : provider.models).map((model) => ({ provider, model })),
+  );
+  const cooling = (c) => (modelCooldownUntil.get(cooldownKey(c.provider, c.model, vision)) ?? 0) > now;
   return [...all.filter((c) => !cooling(c)), ...all.filter(cooling)];
 }
 
@@ -378,7 +572,7 @@ class ModelError extends Error {
 }
 
 /** Gọi MỘT model của MỘT nhà cung cấp (API dạng OpenAI). Ném ModelError nếu lỗi / rỗng. */
-async function callModel(provider, model, makeMessages, deadline) {
+async function callModel(provider, model, makeMessages, deadline, timeoutMs = LLM_TIMEOUT_MS) {
   let mergeSystem = false;
   for (let pass = 0; pass < 2; pass++) {
     const res = await fetch(provider.url, {
@@ -395,7 +589,7 @@ async function callModel(provider, model, makeMessages, deadline) {
         max_tokens: 800, // chừa chỗ cho model suy luận (reasoning) mà vẫn còn đủ để viết câu trả lời
         ...provider.extraBody,
       }),
-      signal: AbortSignal.timeout(Math.max(1000, Math.min(LLM_TIMEOUT_MS, deadline - Date.now()))),
+      signal: AbortSignal.timeout(Math.max(1000, Math.min(timeoutMs, deadline - Date.now()))),
     });
 
     if (!res.ok) {
@@ -425,28 +619,42 @@ async function callModel(provider, model, makeMessages, deadline) {
  * Hỏi AI: thử lần lượt từng (nhà cung cấp, model) cho tới khi có câu trả lời.
  * `userEntry` = tin đang cần trả lời (null ở chế độ tự tương tác: ngữ cảnh đã nằm sẵn trong thread).
  */
-async function askLlm(thread, userEntry, { auto = false } = {}) {
+async function askLlm(thread, userEntry, { auto = false, images = [] } = {}) {
+  const vision = images.length > 0; // có ảnh -> chỉ thử các model có khả năng nhìn ảnh
   const deadline = Date.now() + LLM_TOTAL_BUDGET_MS;
-  let lastError = new ModelError("không có nhà cung cấp AI nào đang bật (kiểm tra DEEPSEEK_API_KEY / OPENROUTER_API_KEY)");
+  let lastError = new ModelError(
+    vision
+      ? "không có model nào xem được ảnh (kiểm tra DEEPSEEK_VISION_MODEL / OPENROUTER_VISION_MODEL)"
+      : "không có nhà cung cấp AI nào đang bật (kiểm tra DEEPSEEK_API_KEY / OPENROUTER_API_KEY)",
+  );
   const primary = activeProviders()[0];
+  const listOf = (p) => (vision ? p.visionModels : p.models);
   const skipped = new Set(); // nhà cung cấp bị bỏ qua trong lượt này (key sai / hết tiền)
 
-  for (const { provider, model } of candidateList()) {
+  for (const { provider, model } of candidateList({ vision })) {
     if (skipped.has(provider.id)) continue;
     if (deadline - Date.now() < 3000) break;
     try {
-      const text = await callModel(provider, model, (opts) => buildLlmMessages(thread, userEntry, { ...opts, auto }), deadline);
-      if (provider.id !== primary?.id || model !== provider.models[0]) log(`Đã trả lời bằng phương án dự phòng: ${provider.label} / ${model}`);
+      const text = await callModel(
+        provider,
+        model,
+        (opts) => buildLlmMessages(thread, userEntry, { ...opts, auto, images }),
+        deadline,
+        vision ? VISION_TIMEOUT_MS : LLM_TIMEOUT_MS,
+      );
+      if (provider.id !== primary?.id || model !== listOf(provider)[0]) log(`Đã trả lời bằng phương án dự phòng: ${provider.label} / ${model}`);
       return { text, model, provider: provider.id };
     } catch (err) {
       lastError = err;
       const status = err.status ?? 0;
-      modelCooldownUntil.set(cooldownKey(provider, model), Date.now() + cooldownMs(status));
-      log(`${provider.label} / ${model} lỗi (${err.message}).`);
+      modelCooldownUntil.set(cooldownKey(provider, model, vision), Date.now() + cooldownMs(status));
+      log(`${provider.label} / ${model} lỗi${vision ? " (khi xem ảnh)" : ""} (${err.message}).`);
       if (status === 401 || status === 402) {
         // Lỗi key / tài khoản: model nào của nhà cung cấp này cũng vậy -> chuyển sang nhà cung cấp kế tiếp
         skipped.add(provider.id);
-        for (const m of provider.models) modelCooldownUntil.set(cooldownKey(provider, m), Date.now() + AUTH_FAIL_COOLDOWN_MS);
+        const until = Date.now() + AUTH_FAIL_COOLDOWN_MS;
+        for (const m of provider.models) modelCooldownUntil.set(cooldownKey(provider, m), until);
+        for (const m of provider.visionModels) modelCooldownUntil.set(cooldownKey(provider, m, true), until);
       }
     }
   }
@@ -546,7 +754,7 @@ async function loadSettings() {
     const file = await storage.readJson("settings.json");
     const data = file?.data;
     if (!data || typeof data !== "object") return;
-    for (const key of ["deepseek", "autoChat"]) {
+    for (const key of ["deepseek", "autoChat", "vision"]) {
       if (typeof data[key] === "boolean") {
         settings[key] = data[key];
         settingsOverrides[key] = data[key];
@@ -706,12 +914,16 @@ function enqueue(threadId, task) {
 
 function quoteContext(data) {
   const quoted = data.quote;
-  if (!quoted || typeof quoted.msg !== "string" || !quoted.msg.trim()) return "";
+  if (!quoted) return "";
   const who = quoted.fromD ? String(quoted.fromD).slice(0, 40) : "ai đó";
-  return ` (đang trả lời tin nhắn của ${who}: "${quoted.msg.trim().slice(0, 200)}")`;
+  if (typeof quoted.msg === "string" && quoted.msg.trim()) {
+    return ` (đang trả lời tin nhắn của ${who}: "${quoted.msg.trim().slice(0, 200)}")`;
+  }
+  if (readQuotedPhoto(data)) return ` (đang trả lời một bức ảnh của ${who})`;
+  return "";
 }
 
-async function handleReply(threadId, data, text) {
+async function handleReply(threadId, data, text, { photo = null, quotedPhoto = null } = {}) {
   const thread = await getThread(threadId);
   const userEntry = {
     role: "user",
@@ -724,11 +936,28 @@ async function handleReply(threadId, data, text) {
   // nhưng cũng không cộng dồn thêm nếu AI vốn đã chậm.
   const humanDelay = sleep(randomBetween(REPLY_DELAY_MS));
 
+  // Ảnh cần xem: ảnh trong chính tin này và/hoặc ảnh cũ được trả lời (quote). Không xem được cái nào (tắt /anh, lỗi tải,
+  // không có model xem ảnh) -> AI được dặn nói thật là chưa xem được.
+  const images = [];
+  if (quotedPhoto) images.push(...(await fetchPhotoForAi(quotedPhoto, quotedPhoto.from, true)));
+  if (photo) images.push(...(await fetchPhotoForAi(photo, userEntry.name)));
+  const wantsImage = Boolean(photo || quotedPhoto);
+  const blindEntry = wantsImage ? { ...userEntry, content: `${userEntry.content} ${NO_IMAGE_NOTE}` } : userEntry; // chỉ dùng cho yêu cầu gửi AI, không lưu vào trí nhớ
+
   let raw = null;
   try {
-    raw = (await askLlm(thread, userEntry)).text;
+    raw = (await askLlm(thread, images.length ? userEntry : blindEntry, { images })).text;
   } catch (err) {
-    log("Tất cả model đều lỗi, báo \"bị lag\" cho nhóm. Lỗi cuối:", err.message);
+    if (images.length) {
+      log("Mọi model xem ảnh đều lỗi, thử lại không kèm ảnh.");
+      try {
+        raw = (await askLlm(thread, blindEntry)).text;
+      } catch (err2) {
+        log("Tất cả model đều lỗi, báo \"bị lag\" cho nhóm. Lỗi cuối:", err2.message);
+      }
+    } else {
+      log("Tất cả model đều lỗi, báo \"bị lag\" cho nhóm. Lỗi cuối:", err.message);
+    }
   }
   await humanDelay;
 
@@ -798,7 +1027,7 @@ function recordAmbient(threadId, data, text) {
 }
 
 /** Quyết định có nên nhờ AI cân nhắc chen vào hay không: nghỉ giữa các lần, trần theo giờ, rồi mới tung xúc xắc. */
-function shouldAutoReply(threadId, text) {
+function shouldAutoReply(threadId, text, { boost = false } = {}) {
   if (!settings.autoChat || activeProviders().length === 0) return false;
   const state = getAutoState(threadId);
   const now = Date.now();
@@ -807,11 +1036,11 @@ function shouldAutoReply(threadId, text) {
   state.calls = state.calls.filter((t) => now - t < 3_600_000);
   if (state.calls.length >= CONFIG.autoMaxPerHour) return false;
   if (fold(text).length < 4) return false; // "ok", "ừ", "hi"... không đáng chen vào
-  const chance = /[?？]/.test(text) ? Math.min(1, CONFIG.autoChance * 2) : CONFIG.autoChance; // câu hỏi dễ được trả lời hơn
+  const chance = boost || /[?？]/.test(text) ? Math.min(1, CONFIG.autoChance * 2) : CONFIG.autoChance; // câu hỏi / ảnh dễ được bình luận hơn
   return Math.random() < chance;
 }
 
-async function handleAutoChat(threadId) {
+async function handleAutoChat(threadId, photo = null) {
   const state = getAutoState(threadId);
   try {
     // Chờ một chút cho cuộc trò chuyện lắng xuống; tin đến trong lúc chờ vẫn được đưa vào ngữ cảnh
@@ -823,11 +1052,18 @@ async function handleAutoChat(threadId) {
     if (!last || last.role !== "user") return; // em vừa là người nói cuối cùng -> không tự nói tiếp
 
     state.lastAt = Date.now();
-    state.calls.push(state.lastAt);
+
+    // Tin ảnh: không xem được ảnh thì thôi, không bình luận mò
+    let images = [];
+    if (photo) {
+      images = await fetchPhotoForAi(photo, photo.from);
+      if (!images.length) return;
+    }
+    state.calls.push(Date.now());
 
     let raw;
     try {
-      raw = (await askLlm(thread, null, { auto: true })).text;
+      raw = (await askLlm(thread, null, { auto: true, images })).text;
     } catch (err) {
       log("Tự tương tác: AI lỗi, bỏ qua lượt này:", err.message); // im lặng, không báo "bị lag" vì không ai hỏi
       return;
@@ -886,10 +1122,24 @@ function deepseekStatus() {
 
 const autoChatStatus = () => `Tự tương tác (nói chuyện không cần gọi tên): đang ${onOff(settings.autoChat)}.`;
 
+function visionStatus() {
+  if (!activeProviders().some((p) => p.visionModels.length > 0)) {
+    return `Xem ảnh: đang ${onOff(settings.vision)}, nhưng hiện không có model nào xem được ảnh (cần DeepSeek đang bật, hoặc đặt OPENROUTER_VISION_MODEL).`;
+  }
+  return `Xem ảnh: đang ${onOff(settings.vision)}.`;
+}
+
+// Lệnh chat bật/tắt: lệnh -> { key trong settings, hàm mô tả trạng thái }
+const TOGGLES = {
+  "/deepseek": { key: "deepseek", status: deepseekStatus },
+  "/auto": { key: "autoChat", status: autoChatStatus },
+  "/anh": { key: "vision", status: visionStatus }, // "/ảnh" sau khi bỏ dấu
+  "/vision": { key: "vision", status: visionStatus },
+};
+
 async function handleToggle(threadId, data, command, rawArg) {
   const arg = { bat: "on", tat: "off" }[rawArg] ?? rawArg; // chấp nhận cả "/auto bật" / "/auto tắt"
-  const key = command === "/deepseek" ? "deepseek" : "autoChat";
-  const status = key === "deepseek" ? deepseekStatus : autoChatStatus;
+  const { key, status } = TOGGLES[command];
   let msg;
 
   if (arg !== "on" && arg !== "off") {
@@ -929,6 +1179,30 @@ async function handleReset(threadId, data) {
     ? "Gâu! Em quên sạch mọi chuyện rồi nè, mình làm quen lại từ đầu nha 🐶"
     : "Gâu... em quên hết rồi nhưng chưa xóa được sổ nhớ trên mây, em sẽ dọn nốt sau nha 🐶";
   await sendText(threadId, msg, data);
+}
+
+/** Tin ảnh: được gọi (gọi tên trong chú thích / @mention / trả lời bot) thì trả lời; không thì coi như tin trò chuyện thường. */
+function onPhoto(threadId, data, rawPhoto) {
+  const name = String(data.dName ?? "").trim().slice(0, 40) || "Thành viên";
+  const caption = rawPhoto.caption.slice(0, MAX_AMBIENT_CHARS);
+  const photo = { ...rawPhoto, from: name };
+  const placeholder = caption ? `[gửi một bức ảnh kèm lời nhắn: "${caption}"]` : "[gửi một bức ảnh]"; // chỉ lưu chữ, KHÔNG lưu ảnh / link ảnh
+
+  const byKeyword = Boolean(caption) && hasTriggerKeyword(caption);
+  const byMention = Array.isArray(data.mentions) && data.mentions.some((m) => idsEqual(m?.uid, ownId));
+  const byReply = Boolean(data.quote) && idsEqual(data.quote.ownerId, ownId);
+  if (byKeyword || byMention || byReply) {
+    enqueue(threadId, () => handleReply(threadId, data, placeholder, { photo, quotedPhoto: readQuotedPhoto(data) }));
+    return;
+  }
+
+  if (!settings.autoChat) return;
+  recordAmbient(threadId, data, placeholder);
+  if (visionReady() && shouldAutoReply(threadId, placeholder, { boost: true })) {
+    const state = getAutoState(threadId);
+    state.pending = true;
+    if (!enqueue(threadId, () => handleAutoChat(threadId, photo))) state.pending = false;
+  }
 }
 
 function onMessage(message) {
@@ -972,6 +1246,13 @@ function onMessage(message) {
     return;
   }
 
+  // Tin ảnh
+  const photo = readIncomingPhoto(data);
+  if (photo) {
+    onPhoto(threadId, data, photo);
+    return;
+  }
+
   const text = typeof data.content === "string" ? data.content.trim() : "";
   if (!text) return;
 
@@ -986,7 +1267,7 @@ function onMessage(message) {
     enqueue(threadId, () => handleWhoAmI(threadId, data));
     return;
   }
-  if (command === "/deepseek" || command === "/auto") {
+  if (Object.hasOwn(TOGGLES, command)) {
     enqueue(threadId, () => handleToggle(threadId, data, command, fold(secondWord)));
     return;
   }
@@ -995,7 +1276,9 @@ function onMessage(message) {
   const byMention = Array.isArray(data.mentions) && data.mentions.some((m) => idsEqual(m?.uid, ownId));
   const byReply = Boolean(data.quote) && idsEqual(data.quote.ownerId, ownId);
   if (byKeyword || byMention || byReply) {
-    enqueue(threadId, () => handleReply(threadId, data, text));
+    // Nếu đang trả lời (quote) một bức ảnh cũ -> cho bot xem ảnh đó
+    const quotedPhoto = readQuotedPhoto(data);
+    enqueue(threadId, () => handleReply(threadId, data, text, { quotedPhoto }));
     return;
   }
 
@@ -1212,7 +1495,16 @@ async function main() {
         .join(" => ") || "(không có)"
     }`,
   );
-  log(`DeepSeek: ${CONFIG.deepseekKey ? onOff(settings.deepseek) : "chưa có key"} | Tự tương tác: ${onOff(settings.autoChat)}`);
+  log(
+    `Bot chỉ phản hồi khi: ${keywordTriggerOff ? "" : "được gọi bằng từ khóa, "}được @mention, hoặc được reply${
+      settings.autoChat ? " (NGOÀI RA tự tương tác đang BẬT: bot đọc cả tin không nhắm tới nó)" : "; tin không nhắm tới bot bị bỏ qua hoàn toàn"
+    }.`,
+  );
+  log(
+    `DeepSeek: ${CONFIG.deepseekKey ? onOff(settings.deepseek) : "chưa có key"} | Tự tương tác: ${onOff(settings.autoChat)} | Xem ảnh: ${
+      visionReady() ? "BẬT" : settings.vision ? "BẬT nhưng chưa có model xem ảnh" : "TẮT"
+    }`,
+  );
 }
 
 process.on("SIGINT", () => shutdown("bị hủy (SIGINT)"));

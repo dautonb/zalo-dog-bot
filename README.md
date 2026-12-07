@@ -1,10 +1,11 @@
 # 🐶 Zalo Dog Bot
 
-Bot AI trong nhóm Zalo đóng vai chú chó **Cún** (thông minh, trung thành, lầy lội).
+Bot AI trong nhóm Zalo đóng vai chú chó **Cún** (thông minh, trung thành, lầy lội, hay vòi đu đủ và xoong cám).
 
 - Giao tiếp trực tiếp với Zalo Web bằng thư viện [`zca-js`](https://www.npmjs.com/package/zca-js) (không cần mở trình duyệt).
 - Trả lời bằng **DeepSeek** (có thể **bật/tắt** bằng biến hoặc lệnh chat, xem mục 5b), và dự phòng bằng các model miễn phí của [OpenRouter](https://openrouter.ai), **thử lần lượt** (xem mục 5): `particle-ai/particle-1:free` → `baidu/ernie-5.5-flash-preview:free` → `nvidia/nemotron-3-ultra-550b-a55b:free` → `nvidia/nemotron-3.5-lightning:free` → `nvidia/nemotron-3.5-super-vl:free`.
-- **Tự tương tác**: không cần gọi tên hay @tag, bot đọc cuộc trò chuyện và thỉnh thoảng tự chen vào như một thành viên (có giới hạn tần suất, bật/tắt được; xem mục 5c).
+- **Quyền riêng tư mặc định**: bot **chỉ đọc tin nhắn và xem ảnh khi được gọi** (gọi tên, @tag, hoặc reply bot). Mọi tin khác trong nhóm bị bỏ qua hoàn toàn: không lưu, không tải ảnh, không gửi cho AI. Chế độ **tự tương tác** (bot tự chen vào không cần gọi) là tùy chọn, **mặc định tắt** (xem mục 5c).
+- **Xem ảnh và bình luận**: nhìn ảnh thành viên gửi (qua DeepSeek `deepseek-flash`) rồi bình luận; bật/tắt bằng `/anh` (xem mục 5d).
 - Chạy **theo phiên 20400 giây (5 giờ 40 phút)** trên GitHub Actions; hết phiên, job **tự gọi phiên kế tiếp** nên bot online liên tục mà không phụ thuộc vào cron của GitHub (xem mục 6).
 - **Mã nguồn công khai, dữ liệu riêng tư**: cookie đăng nhập và trí nhớ hội thoại nằm trong một repo *private* riêng.
 
@@ -117,12 +118,16 @@ Khi `zca-js` làm mới cookie, bot sẽ tự ghi đè `auth.json` (giữ nguyê
 | `DEEPSEEK_ENABLED` | ➖ | `true` / `false`: bật / tắt DeepSeek. Mặc định: **có key thì bật** (xem mục 5b) |
 | `DEEPSEEK_MODEL` | ➖ | Mặc định `deepseek-flash`. Có thể đặt `deepseek-v4-pro`, hoặc nhiều model cách nhau bằng dấu phẩy (thử lần lượt) |
 | `ADMIN_USER_IDS` | ➖ | ID Zalo của admin (cách nhau bằng dấu phẩy), những người được dùng `/deepseek on\|off` và `/auto on\|off`. Gõ `/id` trong nhóm để lấy ID |
-| `AUTO_CHAT` | ➖ | `true` / `false`: bật / tắt tự tương tác không cần gọi tên. Mặc định `true` (xem mục 5c) |
+| `AUTO_CHAT` | ➖ | `true` / `false`: bật / tắt tự tương tác không cần gọi tên. Mặc định **`false` (tắt)** (xem mục 5c) |
 | `AUTO_CHAT_CHANCE` | ➖ | Xác suất bot cân nhắc chen vào mỗi tin, từ 0 đến 1. Mặc định `0.3` (tin có dấu `?` được nhân đôi) |
 | `AUTO_CHAT_COOLDOWN_SECONDS` | ➖ | Nghỉ tối thiểu giữa hai lần cân nhắc trong một nhóm. Mặc định `60` |
 | `AUTO_CHAT_MAX_PER_HOUR` | ➖ | Trần số lần gọi AI cho tự tương tác, mỗi nhóm mỗi giờ. Mặc định `10` |
+| `VISION_ENABLED` | ➖ | `true` / `false`: bật / tắt xem ảnh. Mặc định `true` (xem mục 5d) |
+| `DEEPSEEK_VISION_MODEL` | ➖ | Model DeepSeek dùng khi có ảnh. Mặc định `deepseek-flash` (`deepseek-v4-pro` **không** nhận ảnh) |
+| `OPENROUTER_VISION_MODEL` | ➖ | Model OpenRouter dùng khi có ảnh. **Mặc định để trống = không gửi ảnh cho OpenRouter** (xem cảnh báo ở mục 5d) |
+| `IMAGE_HOST_ALLOWLIST` | ➖ | Thêm tên miền được phép tải ảnh (cách nhau bằng dấu phẩy). Mặc định đã có các tên miền CDN của Zalo |
 | `TARGET_GROUP_IDS` | ➖ | ID các nhóm được phép, cách nhau bằng dấu phẩy. **Để trống = nhận mọi nhóm** |
-| `BOT_TRIGGER_PREFIX` | ➖ | Từ khóa gọi bot, nhiều từ cách nhau bằng dấu phẩy, ví dụ `cún ơi,@cún`. Mặc định `cún ơi` |
+| `BOT_TRIGGER_PREFIX` | ➖ | Từ khóa gọi bot, nhiều từ cách nhau bằng dấu phẩy, ví dụ `cún ơi,@cún`. Mặc định `cún ơi`. Đặt `off` để **tắt gọi bằng từ khóa**: bot chỉ phản hồi khi được @tag hoặc được reply |
 | `OPENROUTER_MODEL` | ➖ | Một hoặc **nhiều model cách nhau bằng dấu phẩy** (thử lần lượt từ trái sang phải). Để trống = dùng chuỗi mặc định ở dưới |
 
 \* Cần **ít nhất một** trong hai API key. Chỉ có `OPENROUTER_API_KEY` thì chạy như phiên bản cũ.
@@ -150,9 +155,11 @@ Cách hoạt động: nếu DeepSeek đang bật thì mỗi câu hỏi được 
 - **Làm admin**: trong nhóm gõ `/id`, bot trả về ID Zalo của bạn; điền ID đó vào `ADMIN_USER_IDS`. Chưa cấu hình admin thì không ai bật/tắt được bằng lệnh (xem trạng thái vẫn được).
 - Tắt DeepSeek mà không có `OPENROUTER_API_KEY` thì bot không còn AI nào để dùng, nên lệnh `/deepseek off` sẽ bị từ chối.
 
-## 5c. Tự tương tác (không cần gọi tên / tag)
+## 5c. Tự tương tác (không cần gọi tên / tag): TÙY CHỌN, mặc định TẮT
 
-Mặc định (`AUTO_CHAT=true`), ngoài lúc được gọi tên, bot **đọc cuộc trò chuyện của nhóm** và thỉnh thoảng tự chen vào như một thành viên:
+**Mặc định (`AUTO_CHAT=false`) bot không tự đọc gì trong nhóm.** Tin nhắn và ảnh chỉ được xử lý khi nhắm tới bot: gọi tên, @tag, hoặc reply bot (xem mục 6). Mọi tin khác bị bỏ qua ngay trong bộ nhớ: không lưu vào repo private, không tải ảnh, không gửi cho nhà cung cấp AI. (Zalo vẫn chuyển mọi tin của nhóm tới tài khoản bot như với mọi thành viên, nhưng bot bỏ chúng đi ngay.) Lúc khởi động, log in dòng `Bot chỉ phản hồi khi: ... tin không nhắm tới bot bị bỏ qua hoàn toàn` để bạn kiểm tra.
+
+Nếu bạn **chủ động bật** (`AUTO_CHAT=true` hoặc admin gõ `/auto on`), ngoài lúc được gọi tên, bot sẽ **đọc cuộc trò chuyện của nhóm** và thỉnh thoảng tự chen vào như một thành viên:
 
 - Với mỗi tin thường (không gọi bot), bot kiểm tra lần lượt: không đang bận → đã nghỉ đủ `AUTO_CHAT_COOLDOWN_SECONDS` → chưa chạm trần `AUTO_CHAT_MAX_PER_HOUR` → tin không quá ngắn (như "ok", "ừ") → tung xúc xắc theo `AUTO_CHAT_CHANCE` (tin có dấu `?` được nhân đôi xác suất).
 - Qua được các bước đó, bot chờ 3–6 giây cho cuộc trò chuyện lắng xuống rồi hỏi AI với toàn bộ ngữ cảnh gần đây. **AI được phép chọn im lặng** (trả thẻ `[IM_LANG]`) khi chuyện của mọi người không liên quan tới nó, nên bot không phải lúc nào cũng nói.
@@ -160,7 +167,22 @@ Mặc định (`AUTO_CHAT=true`), ngoài lúc được gọi tên, bot **đọc 
 - Bot không bao giờ tự nói tiếp ngay sau tin của chính nó.
 - **Chi phí**: mỗi lần cân nhắc là một lần gọi AI (kể cả khi AI chọn im lặng). Mặc định tối đa 10 lần/giờ/nhóm. Với OpenRouter free, hạn mức mỗi ngày khá thấp, nên nếu thấy bot hay báo "bị lag" khi được gọi tên, hãy giảm `AUTO_CHAT_MAX_PER_HOUR` / `AUTO_CHAT_CHANCE`, dùng DeepSeek, hoặc tắt tự tương tác.
 - **Tắt / bật**: biến `AUTO_CHAT=false`, hoặc admin gõ `/auto off` / `/auto on` trong nhóm (có hiệu lực ngay và được lưu như `/deepseek`).
-- ⚠️ **Quyền riêng tư**: khi bật tự tương tác, bot **lưu các tin nhắn thường của nhóm** (cắt tối đa 400 ký tự/tin, giữ 30 tin gần nhất mỗi nhóm) vào repo private để làm ngữ cảnh, và **gửi chúng cho nhà cung cấp AI** (DeepSeek / OpenRouter) mỗi lần cân nhắc. Hãy báo cho thành viên trong nhóm biết. Muốn bot chỉ đọc tin gọi tên như trước, đặt `AUTO_CHAT=false`.
+- ⚠️ **Quyền riêng tư**: chỉ khi bạn bật tự tương tác, bot mới **lưu các tin nhắn thường của nhóm** (cắt tối đa 400 ký tự/tin, giữ 30 tin gần nhất mỗi nhóm) vào repo private để làm ngữ cảnh, và **gửi chúng cho nhà cung cấp AI** (DeepSeek / OpenRouter) mỗi lần cân nhắc. Hãy báo cho thành viên trong nhóm biết. Gõ `/auto` trong nhóm để xem trạng thái, `/auto off` (admin) hoặc đặt `AUTO_CHAT=false` để tắt. Lưu ý: nếu từng dùng `/auto on`, lựa chọn đó được lưu trong `settings.json` ở repo private và **thắng biến `AUTO_CHAT`**; xóa mục `autoChat` trong file đó (hoặc gõ `/auto off`) để quay về mặc định.
+
+## 5d. Xem ảnh và bình luận
+
+Bot nhìn được ảnh thành viên gửi vào nhóm rồi bình luận theo đúng những gì nó thấy.
+
+- **Khi nào bot xem ảnh**: (1) ảnh có **chú thích gọi tên bot** (ví dụ gửi ảnh kèm lời nhắn `Cún ơi xem cái này`), hoặc ảnh có **@mention** bot, hoặc bạn **trả lời (reply)** một tin nhắn của bot bằng một ảnh; (2) nếu bật **tự tương tác** (mục 5c), thỉnh thoảng bot tự bình luận ảnh dù không ai gọi tên. Ảnh được ưu tiên hơn tin chữ (xác suất gấp đôi), nhưng vẫn chịu các giới hạn nghỉ / trần theo giờ của mục 5c.
+- **Reply vào một ảnh cũ rồi hỏi bot**: bấm *Trả lời* (Reply) vào bức ảnh bất kỳ trong nhóm rồi nhắn kèm **tên bot** (ví dụ `Cún ơi ảnh này là gì vậy?`) hoặc @mention bot; bot sẽ nhìn bức ảnh được trả lời đó. Bạn cũng có thể vừa reply ảnh cũ vừa gửi một ảnh mới kèm chú thích gọi tên bot: bot nhìn cả hai (ảnh cũ trước, ảnh mới sau) và biết ảnh nào của ai. Lưu ý: chỉ reply vào ảnh mà **không gọi tên bot** thì bot không xem (vì tin đó không nhắm tới bot). Bot lấy link ảnh Zalo đính kèm trong tin được trả lời, nên nếu Zalo đã làm hết hạn link của ảnh quá cũ thì bot sẽ thử ảnh thu nhỏ, và nếu vẫn lỗi sẽ nói thật là chưa xem được.
+- **AI nào xem ảnh**: DeepSeek `deepseek-flash` (hỗ trợ ảnh JPEG, PNG, GIF, WebP). `deepseek-v4-pro` không nhận ảnh nên bot không dùng cho ảnh. Bot dùng chế độ thinking tắt như tin chữ.
+- **OpenRouter mặc định KHÔNG nhận ảnh.** Model free `nvidia/nemotron-3.5-super-vl:free` nhìn được ảnh, nhưng trang của OpenRouter ghi rõ endpoint free này **ghi log để NVIDIA cải thiện sản phẩm và yêu cầu không gửi dữ liệu cá nhân (như khuôn mặt)**. Ảnh trong nhóm chat rất dễ có mặt người nên mình để tắt. Bạn tự cân nhắc rồi mới bật bằng `OPENROUTER_VISION_MODEL=nvidia/nemotron-3.5-super-vl:free` (làm dự phòng khi DeepSeek lỗi).
+- **Cách hoạt động**: bot tự tải ảnh từ CDN của Zalo (tối đa 5 MB, chỉ nhận JPEG/PNG/GIF/WebP, chỉ từ các tên miền CDN trong danh sách cho phép, kiểm tra cả các bước chuyển hướng), mã hóa base64 rồi gửi cho AI. Nhà cung cấp AI **không** nhận link CDN, và bot **không lưu ảnh hay link ảnh** vào repo private: trí nhớ chỉ ghi một dòng chữ thay thế, ví dụ `[gửi một bức ảnh]`.
+- **Khi không xem được ảnh** (tắt `/anh`, tải lỗi, ảnh quá lớn, định dạng lạ, mọi model xem ảnh đều lỗi): với ảnh có gọi tên, bot được dặn **nói thật là chưa xem được ảnh, không đoán nội dung**. Với ảnh tự tương tác thì bot im lặng.
+- **Bình luận an toàn**: bot được dặn không đoán tên hay danh tính người trong ảnh, và từ chối nhẹ nhàng với ảnh nhạy cảm / xúc phạm.
+- **Bật / tắt**: biến `VISION_ENABLED=false`, hoặc admin gõ `/anh off` / `/anh on` trong nhóm (cũng gõ được `/ảnh`; có hiệu lực ngay và lưu qua các phiên). Ai cũng gõ `/anh` để xem trạng thái.
+- ⚠️ **Quyền riêng tư**: ảnh của thành viên được **gửi cho nhà cung cấp AI** (DeepSeek) mỗi lần bot xem ảnh. Hãy báo cho thành viên trong nhóm. Chỉ muốn bot đọc chữ thì đặt `VISION_ENABLED=false`.
+- **Chưa hỗ trợ**: video (kể cả khi reply vào video), GIF động dạng `chat.gif`, và album nhiều ảnh được xử lý từng ảnh một (bot thường chỉ bình luận một ảnh vì có thời gian nghỉ).
 
 ## 6. Chạy thử
 
@@ -183,7 +205,7 @@ Trong nhóm Zalo, bot **luôn trả lời** khi:
 - tin nhắn có **từ khóa gọi bot** (không phân biệt hoa/thường và dấu: `Cún ơi`, `cun oi` đều được), hoặc có **@mention** đúng tài khoản bot, hoặc
 - thành viên **Trả lời (Reply/Quote)** trực tiếp một tin nhắn của bot.
 
-Ngoài ra, nếu bật **tự tương tác** (mục 5c), bot thỉnh thoảng tự chen vào dù không ai gọi tên.
+Chỉ khi bạn chủ động bật **tự tương tác** (mục 5c, mặc định tắt), bot mới thỉnh thoảng tự chen vào dù không ai gọi tên. Muốn bot **chỉ** phản hồi khi được @tag hoặc reply (không theo từ khóa), đặt `BOT_TRIGGER_PREFIX=off`.
 
 **Các lệnh** (gõ trong nhóm, không cần gọi tên bot):
 
@@ -195,6 +217,8 @@ Ngoài ra, nếu bật **tự tương tác** (mục 5c), bot thỉnh thoảng t�
 | `/deepseek on` / `/deepseek off` | Admin | Bật / tắt DeepSeek ngay, lưu qua các phiên |
 | `/auto` | Mọi người | Xem tự tương tác đang bật hay tắt |
 | `/auto on` / `/auto off` | Admin | Bật / tắt tự tương tác ngay, lưu qua các phiên |
+| `/anh` (hoặc `/ảnh`) | Mọi người | Xem chức năng xem ảnh đang bật hay tắt |
+| `/anh on` / `/anh off` | Admin | Bật / tắt xem ảnh ngay, lưu qua các phiên |
 
 Mỗi câu trả lời được gửi sau độ trễ ngẫu nhiên 1.5–3 giây. Bot bỏ qua tin nhắn của chính nó và tin nhắn quá cũ (hơn 3 phút).
 
@@ -236,7 +260,7 @@ DEEPSEEK_API_KEY=sk-...
 DEEPSEEK_ENABLED=true
 OPENROUTER_API_KEY=sk-or-v1-...
 ADMIN_USER_IDS=
-AUTO_CHAT=true
+AUTO_CHAT=false
 AUTO_CHAT_CHANCE=0.3
 MEMORY_REPO=username/zalo-dog-memory
 PAT_TOKEN=github_pat_...
@@ -255,8 +279,9 @@ npm run start:local  # chạy 1 phiên
 ## 9. Dữ liệu được lưu thế nào
 
 - `auth.json`: `cookie`, `imei`, `userAgent`.
-- `chats/{threadId}.json`: tối đa **30 tin gần nhất** của mỗi nhóm: các tin gọi bot, câu trả lời của bot, và (khi `AUTO_CHAT` bật) **cả các tin trò chuyện thường** của nhóm, mỗi tin cắt tối đa 400 ký tự. Khi `AUTO_CHAT=false`, bot **không** ghi lại tin nhắn nào ngoài các tin gọi bot. Bot lưu định kỳ mỗi 5 phút (các nhóm có tương tác với bot) và lần cuối khi hết phiên (gồm cả nhóm chỉ có thêm tin thường); chỉ ghi khi có thay đổi nên repo private không bị phình commit. Cookie mới (nếu `zca-js` làm mới) cũng được lưu cùng lúc.
-- `settings.json`: chỉ các mục bạn đã đổi bằng lệnh chat (`{"deepseek": false, "autoChat": true}`), được tạo khi có người dùng `/deepseek on|off` hoặc `/auto on|off`.
+- `chats/{threadId}.json`: tối đa **30 tin gần nhất** của mỗi nhóm: các tin gọi bot, câu trả lời của bot, và, **chỉ khi bạn bật `AUTO_CHAT`**, cả các tin trò chuyện thường của nhóm, mỗi tin cắt tối đa 400 ký tự. Mặc định (`AUTO_CHAT=false`), bot **không** ghi lại tin nhắn nào ngoài các tin nhắm tới bot. Bot lưu định kỳ mỗi 5 phút (các nhóm có tương tác với bot) và lần cuối khi hết phiên (gồm cả nhóm chỉ có thêm tin thường); chỉ ghi khi có thay đổi nên repo private không bị phình commit. Cookie mới (nếu `zca-js` làm mới) cũng được lưu cùng lúc.
+- `settings.json`: chỉ các mục bạn đã đổi bằng lệnh chat (`{"deepseek": false, "autoChat": true, "vision": true}`), được tạo khi có người dùng `/deepseek`, `/auto` hoặc `/anh` với `on|off`.
+- **Ảnh không bao giờ được lưu** (cả ảnh lẫn link ảnh): trí nhớ chỉ có một dòng chữ thay thế như `[gửi một bức ảnh]`.
 
 ## 10. Xử lý sự cố
 
@@ -274,6 +299,13 @@ npm run start:local  # chạy 1 phiên
 | Log có `DeepSeek / ... lỗi (HTTP 401 ...)` | `DEEPSEEK_API_KEY` sai hoặc đã bị thu hồi. |
 | Log có `DeepSeek / ... lỗi (HTTP 400/404 ...)` | Tên model sai hoặc đã đổi. Kiểm tra `DEEPSEEK_MODEL` theo <https://api-docs.deepseek.com>; để trống để dùng `deepseek-flash`. |
 | `/deepseek on` hoặc `/auto off` báo "chưa được cấu hình admin" | Gõ `/id`, điền ID vào `ADMIN_USER_IDS`, chạy lại bot (phiên kế tiếp hoặc *Cancel* run hiện tại). |
+| Log có `Ảnh nằm ngoài các tên miền CDN được phép` | Ảnh đến từ một tên miền Zalo chưa có trong danh sách. Bật `LOG_IDS` để thấy tên miền bị chặn (chỉ in tên miền, không in link), rồi thêm vào `IMAGE_HOST_ALLOWLIST`. Xóa run sau khi xem. |
+| Log có `Tải ảnh thất bại (HTTP 403/404 ...)` | Zalo từ chối tải ảnh (link hết hạn hoặc CDN yêu cầu xác thực). Bot sẽ nói thật là chưa xem được ảnh. |
+| Log có `Ảnh có định dạng không hỗ trợ` | Ảnh không phải JPEG/PNG/GIF/WebP (ví dụ JXL, HEIC), DeepSeek không nhận. |
+| Log có `DeepSeek / ... lỗi (khi xem ảnh) (HTTP 400 ...)` | Model đang đặt trong `DEEPSEEK_VISION_MODEL` không nhận ảnh. Để trống để dùng `deepseek-flash`. |
+| Reply vào ảnh cũ mà bot nói "chưa xem được ảnh" | Link ảnh cũ có thể đã hết hạn (xem dòng `Tải ảnh thất bại (HTTP ...)` trong log), hoặc bạn quên gọi tên bot trong tin trả lời, hoặc đã tắt `/anh`. Gửi lại ảnh rồi hỏi sẽ chắc chắn hơn. |
+| Bot vẫn tự chen vào dù mình không bật tự tương tác | Có thể đã từng dùng `/auto on` (được lưu trong `settings.json` ở repo private, thắng biến `AUTO_CHAT`). Gõ `/auto` để xem trạng thái, `/auto off` (admin) để tắt. |
+| Bot không bình luận ảnh | Kiểm tra `/anh` (có đang BẬT và có model xem ảnh không), ảnh có gọi tên bot trong chú thích không, hoặc có đang bật tự tương tác không. |
 | Bot nói quá nhiều / quá ít khi không gọi tên | Chỉnh `AUTO_CHAT_CHANCE` (xác suất), `AUTO_CHAT_COOLDOWN_SECONDS` (nghỉ giữa các lần), `AUTO_CHAT_MAX_PER_HOUR` (trần), hoặc `/auto off`. |
 
 ### Bot không tự chạy (theo lịch / sau khi hết phiên)
