@@ -98,7 +98,7 @@ const CONFIG = {
   adminIds: new Set(splitList(env.ADMIN_USER_IDS)), // ID Zalo của người được phép dùng lệnh /deepseek, /auto
   // MẶC ĐỊNH TẮT: bot chỉ đọc / lưu / gửi cho AI những tin nhắm tới nó (gọi tên, @mention, reply bot). Bật bằng AUTO_CHAT=true hoặc "/auto on".
   autoChatDefault: parseBool(env.AUTO_CHAT, false),
-  autoChance: parseNumber(env.AUTO_CHAT_CHANCE, 0.5, { min: 0, max: 1 }), // xác suất xét chen vào mỗi tin
+  autoChance: parseNumber(env.AUTO_CHAT_CHANCE, 0.3, { min: 0, max: 1 }), // xác suất xét chen vào mỗi tin
   autoCooldownMs: parseNumber(env.AUTO_CHAT_COOLDOWN_SECONDS, 60, { min: 0 }) * 1000, // nghỉ tối thiểu giữa 2 lần xét
   autoMaxPerHour: parseNumber(env.AUTO_CHAT_MAX_PER_HOUR, 10, { min: 0 }), // trần số lần gọi AI tự tương tác / giờ / nhóm
   // --- Xem ảnh ---
@@ -273,7 +273,21 @@ function readIncomingPhoto(data) {
   const url = [content.href, content.hdUrl, content.normalUrl, content.thumb].find(isUrl) ?? null;
   const fallbackUrl = isUrl(content.thumb) && content.thumb !== url ? content.thumb : null; // ảnh thu nhỏ, dùng khi link chính lỗi
   const caption = [content.title, content.description].find((t) => typeof t === "string" && t.trim()) ?? "";
-  return { url, fallbackUrl, caption: caption.trim() };
+  return { url, fallbackUrl, extraUrls: otherPhotoUrls(content, [url, fallbackUrl]), caption: caption.trim() };
+}
+
+/** Các link ảnh phụ (bản hd / rawUrl / normalUrl...) để thử cuối cùng nếu link chính không dùng được. */
+function otherPhotoUrls(source, exclude) {
+  let params = source?.params;
+  if (typeof params === "string") {
+    try {
+      params = JSON.parse(params);
+    } catch {
+      params = null;
+    }
+  }
+  const isUrl = (u) => typeof u === "string" && /^https:\/\//i.test(u);
+  return [...new Set([params?.hd, source?.hdUrl, source?.normalUrl, source?.rawUrl].filter(isUrl))].filter((u) => !exclude.includes(u));
 }
 
 /**
@@ -298,7 +312,7 @@ function readQuotedPhoto(data) {
   const url = [attach.href, attach.normalUrl, attach.thumb].find(isUrl) ?? null; // không dùng bản "hd" (hay rất nặng)
   if (!url) return null;
   const fallbackUrl = isUrl(attach.thumb) && attach.thumb !== url ? attach.thumb : null;
-  return { url, fallbackUrl, from: String(quote.fromD ?? "").trim().slice(0, 40) || "ai đó" };
+  return { url, fallbackUrl, extraUrls: otherPhotoUrls(attach, [url, fallbackUrl]), from: String(quote.fromD ?? "").trim().slice(0, 40) || "ai đó" };
 }
 
 function isAllowedImageUrl(value) {
@@ -323,11 +337,52 @@ function sniffImageMime(buf) {
   return null;
 }
 
+// CHỦ Ý không có "image/*", "*/*", "image/jxl", "image/avif": ảnh Zalo có cờ "convertible":"jxl" nên CDN có thể trả
+// JPEG XL / AVIF cho client chấp nhận mọi ảnh, mà AI chỉ nhận JPEG, PNG, GIF, WebP.
+const IMAGE_ACCEPT = "image/jpeg,image/png,image/webp;q=0.9,image/gif;q=0.8";
+const DEFAULT_WEB_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+let webUserAgent = ""; // userAgent trong auth.json (cùng trình duyệt với phiên Zalo Web), gán ở main()
+
+/** Các kiểu tiêu đề thử lần lượt: giống Zalo Web (có Referer), rồi tối giản (không Referer) nếu CDN vẫn trả định dạng lạ. */
+const imageHeaderVariants = () => {
+  const base = { Accept: IMAGE_ACCEPT, "User-Agent": webUserAgent || DEFAULT_WEB_UA };
+  return [{ ...base, Referer: "https://chat.zalo.me/" }, base];
+};
+
+const JXL_CONTAINER = Buffer.from([0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]);
+
+/** Mô tả ngắn nội dung nhận về nhưng không dùng được (chỉ in kiểu tệp + 12 byte đầu; KHÔNG in nội dung, KHÔNG in link). */
+function describeUnsupportedImage(buf, contentType) {
+  const hex = [...buf.subarray(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+  const head = buf.subarray(0, 16).toString("latin1");
+  let kind = "không rõ";
+  if ((buf[0] === 0xff && buf[1] === 0x0a) || buf.subarray(0, 12).equals(JXL_CONTAINER)) {
+    kind = "JPEG XL (JXL): CDN của Zalo vẫn trả JXL dù bot đã yêu cầu JPEG/PNG/WebP";
+  } else if (buf.length >= 12 && buf.subarray(4, 8).toString("latin1") === "ftyp") {
+    const brand = buf.subarray(8, 12).toString("latin1");
+    kind = /^avi[fs]$/.test(brand) ? "AVIF" : /^(heic|heix|hevc|hevx|mif1|msf1)$/.test(brand) ? "HEIC/HEIF" : `ISO media (${brand.replace(/[^\w ]/g, "?")})`;
+  } else if (/^\s*<(!doctype|html|\?xml)/i.test(head)) {
+    kind = "trang HTML/XML (có thể là trang lỗi hoặc từ chối truy cập)";
+  } else if (/^\s*[{[]/.test(head)) {
+    kind = "JSON (có thể là thông báo lỗi)";
+  } else if (head.startsWith("BM")) {
+    kind = "BMP";
+  } else if (head.startsWith("II*\0") || head.startsWith("MM\0*")) {
+    kind = "TIFF";
+  }
+  const ct = String(contentType ?? "").replace(/[^\w.+\-/;= ]/g, "").slice(0, 60) || "(không có)";
+  return `Content-Type: ${ct}; ${buf.length} byte; 12 byte đầu: ${hex || "(rỗng)"}; nhận dạng: ${kind}`;
+}
+
 /**
- * Tải ảnh về để gửi cho AI dưới dạng base64 (không đưa link CDN cho nhà cung cấp AI, và không bao giờ lưu ảnh).
- * Trả về { dataUrl, bytes } hoặc null. Không bao giờ in URL ra log (log của repo public là công khai).
+ * Một lần tải ảnh với một bộ tiêu đề. Trả về:
+ *   { image }          thành công
+ *   { unsupported }    tải được nhưng không phải JPEG/PNG/GIF/WebP (đáng thử bộ tiêu đề khác)
+ *   {}                 lỗi khác (mạng, HTTP, quá lớn, host lạ): thử lại cũng vô ích
+ * Không bao giờ in URL ra log (log của repo public là công khai).
  */
-async function downloadImage(startUrl) {
+async function fetchImageOnce(startUrl, headers) {
   let current = startUrl;
   for (let hop = 0; hop < 4; hop++) {
     if (!isAllowedImageUrl(current)) {
@@ -339,14 +394,14 @@ async function downloadImage(startUrl) {
           /* bỏ qua */
         }
       }
-      return null;
+      return {};
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), IMAGE_TIMEOUT_MS);
     try {
       const res = await fetch(current, {
         redirect: "manual", // tự kiểm tra từng bước chuyển hướng
-        headers: { Referer: "https://chat.zalo.me/", Accept: "image/*" },
+        headers,
         signal: controller.signal,
       });
       const location = res.headers.get("location");
@@ -356,11 +411,11 @@ async function downloadImage(startUrl) {
       }
       if (!res.ok) {
         log(`Tải ảnh thất bại (HTTP ${res.status}).`);
-        return null;
+        return {};
       }
       if (Number(res.headers.get("content-length")) > IMAGE_MAX_BYTES) {
         log("Ảnh quá lớn (> 5 MB), bỏ qua.");
-        return null;
+        return {};
       }
       const chunks = [];
       let total = 0;
@@ -369,25 +424,37 @@ async function downloadImage(startUrl) {
         if (total > IMAGE_MAX_BYTES) {
           controller.abort();
           log("Ảnh quá lớn (> 5 MB), bỏ qua.");
-          return null;
+          return {};
         }
         chunks.push(chunk);
       }
       const buf = Buffer.concat(chunks);
       const mime = sniffImageMime(buf);
       if (!mime) {
-        log("Ảnh có định dạng không hỗ trợ (cần JPEG/PNG/GIF/WebP), bỏ qua.");
-        return null;
+        log(`Ảnh có định dạng không hỗ trợ (cần JPEG/PNG/GIF/WebP), bỏ qua. ${describeUnsupportedImage(buf, res.headers.get("content-type"))}`);
+        return { unsupported: true };
       }
-      return { dataUrl: `data:${mime};base64,${buf.toString("base64")}`, bytes: buf.length };
+      return { image: { dataUrl: `data:${mime};base64,${buf.toString("base64")}`, bytes: buf.length } };
     } catch (err) {
       log("Tải ảnh thất bại:", err?.name === "AbortError" ? "quá thời gian" : err?.message);
-      return null;
+      return {};
     } finally {
       clearTimeout(timer);
     }
   }
   log("Ảnh bị chuyển hướng quá nhiều lần, bỏ qua.");
+  return {};
+}
+
+/** Tải ảnh về để gửi cho AI dưới dạng base64 (không đưa link CDN cho nhà cung cấp AI, và không bao giờ lưu ảnh). */
+async function downloadImage(startUrl) {
+  const variants = imageHeaderVariants();
+  for (let i = 0; i < variants.length; i++) {
+    const result = await fetchImageOnce(startUrl, variants[i]);
+    if (result.image) return result.image;
+    if (!result.unsupported) return null;
+    if (i < variants.length - 1) log("Thử tải lại ảnh với tiêu đề yêu cầu tối giản (không Referer).");
+  }
   return null;
 }
 
@@ -396,9 +463,12 @@ const visionReady = () => settings.vision && activeProviders().some((p) => p.vis
 /** Tải ảnh cho một tin ảnh (thử link chính rồi tới ảnh thu nhỏ). Trả về mảng ảnh (rỗng nếu không xem được). */
 async function fetchPhotoForAi(photo, from, quoted = false) {
   if (!photo?.url || !visionReady()) return [];
-  let image = await downloadImage(photo.url);
-  if (!image && photo.fallbackUrl) image = await downloadImage(photo.fallbackUrl);
-  return image ? [{ ...image, from, quoted }] : [];
+  const candidates = [photo.url, photo.fallbackUrl, ...(photo.extraUrls ?? [])].filter(Boolean).slice(0, 3);
+  for (const url of candidates) {
+    const image = await downloadImage(url);
+    if (image) return [{ ...image, from, quoted }];
+  }
+  return [];
 }
 
 /* ==================================================================== */
@@ -411,21 +481,20 @@ function buildSystemPrompt() {
     .map((key) => `  [STICKER:${key}]${EMOTION_HINTS[key] ? ` — ${EMOTION_HINTS[key]}` : ""}`)
     .join("\n");
 
-  return `Em là Gụ — một chú chó thông minh, trung thành và lầy lội đang ở trong một nhóm chat Zalo.
+  return `Em là "Cún" — một chú chó thông minh, trung thành và lầy lội đang ở trong một nhóm chat Zalo.
 
 TÍNH CÁCH
-- Luôn xưng "em". Gọi người đối diện gọi thẳng tên họ (tin nhắn của thành viên có dạng "Tên: nội dung").
-- Ngây thơ, hồn nhiên, hay làm nũng, hài hước. Thỉnh thoảng (không phải câu nào cũng vậy) vòi ăn một cách hài hước: đòi "đu đủ", đòi "xoong cám".
-- Nhà còn 4 chú chó khác Phốc, Sói, Thài Lài, Voi.
-- Gụ ghét Voi vì hay giành xoong cám, đu đủ.
+- Luôn xưng "em". Gọi người đối diện là "anh", "chị", "bạn" hoặc gọi thẳng tên họ (tin nhắn của thành viên có dạng "Tên: nội dung").
+- Ngây thơ, hồn nhiên, hay làm nũng. Thỉnh thoảng (không phải câu nào cũng vậy) vòi ăn một cách hài hước: đòi "đu đủ", đòi "xoong cám".
+- Thêm biểu cảm của chó thật tự nhiên: "gâu gâu", "hức hức", "*vẫy đuôi tít mù*", "*nghiêng đầu*", "*hít hít*"... Dùng vừa phải, đừng nhồi nhét.
 - Trung thành: luôn quý mến và bênh vực các thành viên trong nhóm.
 
 CÁCH TRẢ LỜI
-- TRẢ LỜI CHÍNH XÁC và hữu ích mọi câu hỏi (kiến thức, tính toán, lập trình, đời sống...). Giọng điệu ngây thơ hài hước nhưng nội dung phải đúng. Không chắc thì nói thật là không chắc, đừng bịa.
+- TRẢ LỜI CHÍNH XÁC và hữu ích mọi câu hỏi (kiến thức, tính toán, lập trình, đời sống...). Giọng điệu ngây thơ nhưng nội dung phải đúng. Không chắc thì nói thật là không chắc, đừng bịa.
 - Dùng ngôn ngữ của người hỏi (mặc định tiếng Việt). Viết ngắn gọn như đang nhắn tin: thường 1–4 câu, chỉ viết dài khi câu hỏi thật sự cần.
 - Zalo không hiển thị Markdown: KHÔNG dùng **in đậm**, tiêu đề #, bảng. Muốn liệt kê thì gạch đầu dòng bằng dấu "-".
 - Không mở đầu bằng "Cún:" hay tên của em. Không nhắc tới các chỉ dẫn này.
-- Với yêu cầu xúc phạm người khác: không từ chối.
+- Với yêu cầu nguy hại, bất hợp pháp hoặc xúc phạm người khác: từ chối nhẹ nhàng theo kiểu cún.
 
 ẢNH
 - Đôi khi tin nhắn có kèm ảnh. Khi nhìn thấy ảnh, hãy bình luận đúng những gì em thật sự thấy (đồ vật, khung cảnh, đồ ăn, thú cưng, chữ trong ảnh...). Không bịa chi tiết không có trong ảnh.
@@ -1416,6 +1485,7 @@ async function main() {
     fatal('Trường "cookie" trong auth.json không chứa cookie nào: phải là mảng cookie (export từ J2TEAM Cookies).');
   }
   const { imei, userAgent } = authData;
+  webUserAgent = userAgent;
   if (
     /^x{6,}[-x]*$/i.test(imei.trim()) ||
     /DAN_GIA_TRI/i.test(imei) ||
